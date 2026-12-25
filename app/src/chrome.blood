@@ -72,11 +72,6 @@ pub fn draw_header(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now:
         let host_w = min(batatui.width(host), 24)
         let _ = b.write(batatui.rect(brand_end, y, host_w, 1), clip(host, 24), batatui.fg(muted()))
         brand_end += host_w
-        if w >= 140 {
-            let tag = "   AI usage intelligence"
-            let _ = b.write(batatui.rect(brand_end, y, batatui.width(tag), 1), tag, batatui.fg(faint()))
-            brand_end += batatui.width(tag)
-        }
     } else {
         let name = " KAI"
         let _ = b.write(batatui.rect(x0 + 2, y, batatui.width(name), 1), name, batatui.Style { fg: text(), add: BOLD })
