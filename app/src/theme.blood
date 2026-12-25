@@ -1,0 +1,97 @@
+namespace kaiusage
+
+pub const BOLD: u64 = 1
+pub const DIM: u64 = 2
+pub const ITALIC: u64 = 4
+pub const UNDERLINED: u64 = 8
+pub const REVERSED: u64 = 64
+pub const CROSSED_OUT: u64 = 256
+
+// KAIUSAGE palette: deep navy ink, cool slate hairlines, mint signal accent,
+// amber spend, violet models, rose alerts. Every screen pulls from here.
+
+pub fn ink() -> batatui.Color { .Rgb(0x06,0x0A,0x11) }
+pub fn surface() -> batatui.Color { .Rgb(0x0C,0x12,0x1D) }
+pub fn surface2() -> batatui.Color { .Rgb(0x12,0x1C,0x2B) }
+pub fn surface3() -> batatui.Color { .Rgb(0x18,0x25,0x38) }
+pub fn line() -> batatui.Color { .Rgb(0x1E,0x2C,0x40) }
+pub fn line_hot() -> batatui.Color { .Rgb(0x30,0x48,0x63) }
+pub fn text() -> batatui.Color { .Rgb(0xE8,0xEF,0xF9) }
+pub fn muted() -> batatui.Color { .Rgb(0x8B,0x9C,0xB6) }
+pub fn faint() -> batatui.Color { .Rgb(0x58,0x6A,0x84) }
+pub fn ghost() -> batatui.Color { .Rgb(0x2A,0x3A,0x52) }
+pub fn track() -> batatui.Color { .Rgb(0x17,0x23,0x35) }
+pub fn accent() -> batatui.Color { .Rgb(0x5E,0xEA,0xD4) }
+pub fn sky() -> batatui.Color { .Rgb(0x7D,0xD3,0xFC) }
+pub fn violet() -> batatui.Color { .Rgb(0xB3,0x9D,0xFF) }
+pub fn amber() -> batatui.Color { .Rgb(0xFB,0xBF,0x24) }
+pub fn orange() -> batatui.Color { .Rgb(0xFB,0x92,0x3C) }
+pub fn rose() -> batatui.Color { .Rgb(0xFB,0x71,0x85) }
+pub fn green() -> batatui.Color { .Rgb(0x34,0xD3,0x99) }
+pub fn red() -> batatui.Color { .Rgb(0xF8,0x71,0x71) }
+pub fn pink() -> batatui.Color { .Rgb(0xF4,0x72,0xB6) }
+
+pub fn base_style() -> batatui.Style { batatui.Style { fg: text(), bg: ink() } }
+pub fn surface_style() -> batatui.Style { batatui.Style { fg: text(), bg: surface() } }
+
+pub fn bold(c: batatui.Color) -> batatui.Style { batatui.Style { fg: c, add: BOLD } }
+pub fn dim(c: batatui.Color) -> batatui.Style { batatui.Style { fg: c, add: DIM } }
+
+/// Severity tone for a used-percent value. 100% is critical.
+pub fn severity(used: f64) -> batatui.Color {
+    if used >= 95.0 { rose() }
+    else if used >= 80.0 { orange() }
+    else if used >= 60.0 { amber() }
+    else { accent() }
+}
+
+/// Four-step bar color for an arbitrary 0..1 load.
+pub fn heat(frac: f64) -> batatui.Color {
+    if frac >= 0.8 { rose() }
+    else if frac >= 0.55 { amber() }
+    else if frac >= 0.3 { sky() }
+    else { accent() }
+}
+
+pub fn provider_color(provider: str) -> batatui.Color {
+    match provider {
+        "codex" => sky()
+        "commandcode" => amber()
+        "opencode-go" => violet()
+        "opencode-zen-free" => green()
+        "anthropic-oauth" | "anthropic" => orange()
+        "zcode" => pink()
+        "qoder" => .Rgb(0x60,0xA5,0xFA)
+        "ollama-cloud" | "ollama" => .Rgb(0x94,0xA3,0xB8)
+        "nous-portal" | "nous" => accent()
+        _ => muted()
+    }
+}
+
+pub fn agent_color(id: str) -> batatui.Color {
+    match id {
+        "hermes" => amber()
+        "hindsight" => violet()
+        "OpenAI" | "openai" => green()
+        "codex" => sky()
+        "Python-urllib" => rose()
+        "curl" => orange()
+        _ => accent()
+    }
+}
+
+pub fn provider_label(provider: str) -> str {
+    match provider {
+        "codex" => "Codex"
+        "commandcode" => "CommandCode"
+        "opencode-go" => "OpenCode Go"
+        "opencode-zen-free" => "OpenCode Zen"
+        "anthropic-oauth" | "anthropic" => "Anthropic"
+        "zcode" => "ZCode"
+        "qoder" => "Qoder"
+        "ollama-cloud" => "Ollama Cloud"
+        "nous-portal" => "Nous Portal"
+        "" => "direct"
+        _ => provider.clone()
+    }
+}

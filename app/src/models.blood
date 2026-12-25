@@ -1,0 +1,386 @@
+namespace kaiusage
+
+// Model routes: provider mix, a sortable ranked table with a selection cursor,
+// and a dossier that explains the selected route.
+
+struct Cols {
+    compact: bool
+    model_x: u64
+    prov_x: u64
+    calls_x: u64
+    tok_x: u64
+    cost_x: u64
+    err_x: u64
+    bar_x: u64
+    model_w: u64
+    prov_w: u64
+    bar_w: u64
+}
+
+fn clamp_u(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn route_cols(inner: batatui.Rect) -> Cols {
+    let x0 = inner.x
+    let w = inner.w
+    if w < 84 {
+        let bar_w: u64 = if w >= 52 { 6 } else { 0 }
+        let fixed: u64 = 6 + 1 + 7 + 1 + 8 + 1 + 5 + if bar_w > 0 { 1 + bar_w } else { 0 }
+        let model_w = sub(w, fixed)
+        let calls_x = x0 + 6 + model_w + 1
+        let cost_x = calls_x + 7 + 1
+        let err_x = cost_x + 8 + 1
+        let bar_x = if bar_w > 0 { err_x + 5 + 1 } else { inner.right() }
+        return Cols { compact: true, model_x: x0 + 6, prov_x: x0, calls_x, tok_x: x0, cost_x, err_x, bar_x, model_w, prov_w: 0, bar_w }
+    }
+    let model_w = clamp_u(w * 26 / 100, 16, 34)
+    let prov_w = clamp_u(w * 17 / 100, 12, 24)
+    let model_x = x0 + 6
+    let prov_x = model_x + model_w + 2
+    let calls_x = prov_x + prov_w + 1
+    let tok_x = calls_x + 7 + 1
+    let cost_x = tok_x + 7 + 1
+    let err_x = cost_x + 8 + 1
+    let fixed_end = err_x + 5 + 2
+    let avail = sub(inner.right(), fixed_end)
+    let bar_w = min(24, avail)
+    let bar_x = core_bar_x(inner.right(), bar_w, avail)
+    Cols { compact: false, model_x, prov_x, calls_x, tok_x, cost_x, err_x, bar_x, model_w, prov_w, bar_w }
+}
+
+fn core_bar_x(right: u64, bar_w: u64, _avail: u64) -> u64 { sub(right, bar_w) }
+
+fn sort_value(m: ModelRow, sort: u64) -> f64 {
+    match sort {
+        0 => m.cost
+        1 => m.calls.to_f64()
+        2 => (m.input + m.output).to_f64()
+        _ => m.errors.to_f64()
+    }
+}
+
+fn draw_provider_mix(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot) {
+    let usage = snap.usage.clone()
+    let aggs = provider_aggs(usage.clone())
+    let total_cost = usage.cost
+    let total_calls = usage.calls
+    let by_cost = total_cost > 0.0
+    let denom: f64 = if by_cost { total_cost } else { total_calls.to_f64() }
+    if denom <= 0.0 { denom = 1.0 }
+    let right = "${aggs.len()} providers · ${usage.models.len()} routes"
+    let inner = panel(mut b, area, "01", "PROVIDER MIX", sky(), if area.w >= 66 { right } else { "" }, false)
+    if inner.w < 20 || inner.h == 0 { return }
+    if aggs.is_empty() {
+        let _ = b.write(inner.row(0), "No provider attribution in this snapshot.", batatui.fg(muted()))
+        return
+    }
+    // Stacked share bar: top five providers plus an aggregated remainder.
+    let top_n = min(6, aggs.len())
+    let colors: Vec<batatui.Color> = []
+    let shares: Vec<f64> = []
+    let labels: Vec<str> = []
+    let values: Vec<str> = []
+    let shown_share: f64 = 0.0
+    for i in 0..top_n {
+        let a = aggs[i].clone()
+        let part = if by_cost { a.cost } else { a.calls.to_f64() }
+        let share = part / denom
+        shown_share += share
+        colors.push(provider_color(a.provider.clone()))
+        shares.push(share)
+        let lbl = a.label.clone()
+        if batatui.width(lbl) > 14 { lbl = clip(lbl, 14) }
+        labels.push(lbl)
+        let amount = if by_cost { money_compact(a.cost) } else { "${human(a.calls)} calls".clone() }
+        values.push("${pct0(share * 100.0)} $amount")
+    }
+    if aggs.len() > top_n {
+        let rest = clamp01(1.0 - shown_share)
+        colors.push(muted())
+        shares.push(rest)
+        labels.push("other".clone())
+        let other_cost = cost_remainder(usage.clone(), top_n)
+        values.push("${pct0(rest * 100.0)} ${money_compact(other_cost)}")
+    }
+    let bar_w = inner.w
+    let prev: u64 = 0
+    for i in 0..shares.len() {
+        let cum = clamp01(cum_share(shares.clone(), i))
+        let end = (cum * bar_w.to_f64() + 0.5).to_u64()
+        if i + 1 == shares.len() { end = bar_w }
+        if end < prev { end = prev }
+        if end > bar_w { end = bar_w }
+        if end > prev {
+            let _ = b.write(batatui.rect(inner.x + prev, inner.y, end - prev, 1), batatui.repeat("█", end - prev), batatui.fg(colors[i]))
+        }
+        prev = end
+    }
+    // Legend flows across up to two rows, leaving the final row for an insight.
+    let legend_rows = if inner.h >= 4 { 2 } else if inner.h >= 2 { 1 } else { 0 }
+    let lx = inner.x
+    let ly = inner.y + 1
+    let row_used: u64 = 0
+    let max_rows: u64 = legend_rows
+    for i in 0..labels.len() {
+        let item = "${labels[i]} ${values[i]}"
+        let iw = 2 + batatui.width(item)
+        if max_rows == 0 || ly >= inner.y + 1 + max_rows { break }
+        if lx > inner.x && lx + iw > inner.right() {
+            ly += 1
+            lx = inner.x
+            if ly >= inner.y + 1 + max_rows { break }
+        }
+        draw_dot(mut b, lx, ly, colors[i])
+        let _ = b.write(batatui.rect(lx + 2, ly, min(batatui.width(item), sub(inner.right(), lx + 2)), 1), clip(item, sub(inner.right(), lx + 2)), batatui.fg(if i == 0 { text() } else { muted() }))
+        lx += iw + 3
+        row_used += 1
+    }
+    if inner.h >= 4 {
+        let ranked = models_ranked(usage.clone(), 0)
+        if !ranked.is_empty() {
+            let top = ranked[0].clone()
+            let share = if total_cost > 0.0 { top.cost / total_cost * 100.0 } else { 0.0 }
+            let insight = "Top route by spend: ${clip(top.name.clone(), 30)} · ${pct0(share)} of period spend · ${commas(top.calls)} calls · ${human(top.input + top.output)} tokens"
+            let _ = b.write(inner.row(inner.h - 1), clip(insight, inner.w), batatui.fg(faint()))
+        }
+    }
+}
+
+fn cum_share(shares: Vec<f64>, upto: u64) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..=min(upto, shares.len() - 1) { s += shares[i] }
+    if s > 1.0 { 1.0 } else { s }
+}
+
+fn cost_remainder(usage: Usage, top_n: u64) -> f64 {
+    let aggs = provider_aggs(usage)
+    let rest: f64 = 0.0
+    for i in top_n..aggs.len() { rest += aggs[i].cost }
+    rest
+}
+
+fn draw_model_table(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Dashboard, num: str, focus: bool) {
+    let usage = snap.usage.clone()
+    let models = models_ranked(usage.clone(), d.sort)
+    let total = models.len()
+    let right = ""
+    if area.w >= 60 {
+        right = "${sort_label(d.sort)} · ${total} routes"
+        if focus && area.w >= 80 { right = "${right} · S sorts" }
+    }
+    let title = if focus { "MODEL ROUTES" } else { "MODEL ROUTES" }
+    let inner = panel(mut b, area, num, title, violet(), right, focus)
+    if inner.w < 16 || inner.h == 0 { return }
+    let c = route_cols(inner)
+    if models.is_empty() {
+        let _ = b.write(inner.row(0), "No model routes recorded for this period.", batatui.fg(muted()))
+        return
+    }
+    // Header.
+    let hy = inner.y
+    let head = batatui.fg(faint())
+    let _ = b.write(batatui.rect(inner.x + 1, hy, 2, 1), "#", head)
+    let _ = b.write(batatui.rect(c.model_x, hy, c.model_w, 1), "MODEL", head)
+    if !c.compact {
+        let _ = b.write(batatui.rect(c.prov_x, hy, c.prov_w, 1), "ACCOUNT / PLAN", head)
+    }
+    let _ = b.write(batatui.rect(c.calls_x, hy, 7, 1), pad_left("CALLS", 7), head)
+    if !c.compact {
+        let _ = b.write(batatui.rect(c.tok_x, hy, 7, 1), pad_left("TOKENS", 7), head)
+    }
+    let _ = b.write(batatui.rect(c.cost_x, hy, 8, 1), pad_left("SPEND", 8), head)
+    let _ = b.write(batatui.rect(c.err_x, hy, 5, 1), pad_left("ERR", 5), head)
+    if c.bar_w > 0 {
+        let _ = b.write(batatui.rect(c.bar_x, hy, c.bar_w, 1), pad_left("SHARE", c.bar_w), head)
+    }
+    let rule_y = hy + 1
+    if inner.h >= 3 {
+        let _ = b.write(batatui.rect(inner.x, rule_y, inner.w, 1), batatui.repeat("┄", inner.w), batatui.fg(ghost()))
+    }
+    let rows_vis = sub(inner.h, 2)
+    if rows_vis == 0 { return }
+    let sel = min(d.model_sel, total - 1)
+    let offset: u64 = 0
+    if sel >= rows_vis { offset = sel - rows_vis + 1 }
+    if offset + rows_vis > total { offset = sub(total, rows_vis) }
+    let top_metric = sort_value(models[0].clone(), d.sort)
+    let max_metric: f64 = if top_metric > 0.0000001 { top_metric } else { 0.0000001 }
+    let top = min(total, offset + rows_vis)
+    for idx in offset..top {
+        let m = models[idx].clone()
+        let y = rule_y + 1 + (idx - offset)
+        let selected = idx == sel
+        if selected {
+            b.paint(batatui.rect(inner.x, y, inner.w, 1), batatui.Style { bg: surface2() })
+            b.set(inner.x, y, "▌", batatui.fg(accent()))
+        }
+        let rank_x = if selected { inner.x + 1 } else { inner.x }
+        let _ = b.write(batatui.rect(rank_x, y, 2, 1), pad_left(pad_zeros(idx + 1, 2), 2), batatui.fg(if selected { accent() } else { ghost() }))
+        let pcol = provider_color(m.provider.clone())
+        draw_dot(mut b, inner.x + 4, y, pcol)
+        let name_txt = clip(m.name.clone(), c.model_w)
+        let _ = b.write(batatui.rect(c.model_x, y, c.model_w, 1), name_txt, batatui.Style { fg: if selected { accent() } else { text() }, add: BOLD })
+        if !c.compact {
+            let _ = b.write(batatui.rect(c.prov_x, y, c.prov_w, 1), clip(m.sub.clone(), c.prov_w), batatui.fg(if selected { muted() } else { faint() }))
+        }
+        let _ = b.write(batatui.rect(c.calls_x, y, 7, 1), pad_left(commas(m.calls), 7), batatui.fg(text()))
+        if !c.compact {
+            let _ = b.write(batatui.rect(c.tok_x, y, 7, 1), pad_left(human(m.input + m.output), 7), batatui.fg(muted()))
+        }
+        let cost_txt = if m.cost >= 0.0001 { money(m.cost) } else if m.cost > 0.0 { "<$0.0001" } else if m.unpriced > 0 { "unpriced" } else { "—" }
+        let _ = b.write(batatui.rect(c.cost_x, y, 8, 1), pad_left(clip(cost_txt.clone(), 8), 8), batatui.fg(if m.cost > 0.0 { amber() } else { faint() }))
+        let er = pct_errors(m.calls, m.errors)
+        let err_col = if er >= 20.0 { rose() } else if er >= 2.0 { amber() } else if m.errors == 0 { ghost() } else { muted() }
+        let err_txt = if m.errors == 0 { "—".clone() } else if er < 1.0 { pct1(er) } else { pct0(er) }
+        let _ = b.write(batatui.rect(c.err_x, y, 5, 1), pad_left(err_txt, 5), batatui.fg(err_col))
+        if c.bar_w > 0 {
+            let frac = clamp01(sort_value(m.clone(), d.sort) / max_metric)
+            draw_bar(mut b, c.bar_x, y, c.bar_w, frac, pcol)
+        }
+    }
+    if top < total {
+        let hidden = total - top
+        let note = "▼ $hidden more"
+        let _ = b.write(batatui.rect(sub(inner.right(), batatui.width(note)), inner.bottom() - 1, batatui.width(note), 1), note, batatui.fg(faint()))
+    }
+}
+
+// Panel.inner is cheap and pure, so the column grid can be computed before the
+// panel is painted (same border/padding as ui.panel).
+fn panel_inner_guess(area: batatui.Rect) -> batatui.Rect {
+    if area.w < 4 || area.h < 3 { return batatui.Rect {} }
+    batatui.rect(area.x + 2, area.y + 1, sub(area.w, 4), sub(area.h, 2))
+}
+
+fn draw_dossier(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Dashboard) {
+    let usage = snap.usage.clone()
+    let models = models_ranked(usage.clone(), d.sort)
+    if models.is_empty() { return }
+    let m = models[min(d.model_sel, models.len() - 1)].clone()
+    let pcol = provider_color(m.provider.clone())
+    let inner = panel(mut b, area, "03", "ROUTE DOSSIER", pcol, if area.w >= 60 { "MODEL" } else { "" }, false)
+    if inner.w < 20 || inner.h == 0 { return }
+    let tok = m.input + m.output
+    let total_tok = tokens_total(usage.clone())
+    let er = pct_errors(m.calls, m.errors)
+    // Row 0 — identity.
+    let r0 = batatui.rich([
+        batatui.span("● ", batatui.fg(pcol)),
+        batatui.span(clip(m.name.clone(), 38), batatui.Style { fg: text(), add: BOLD }),
+        batatui.span("  ${clip(m.sub.clone(), 36)}", batatui.fg(muted())),
+        batatui.span("   via ${provider_label(m.provider.clone())}", batatui.fg(faint())),
+    ])
+    r0.render(inner.row(0), mut b)
+    // Row 1 — operational headline.
+    let narrow = inner.w < 118
+    if inner.h >= 2 {
+        let r1 = if narrow {
+            batatui.rich([
+                batatui.span("CALLS ", batatui.fg(faint())), batatui.span(commas(m.calls), batatui.Style { fg: text(), add: BOLD }),
+                batatui.span("  ·  ERR ", batatui.fg(faint())), batatui.span("${commas(m.errors)} (${pct1(er)})", batatui.fg(if er >= 10.0 { rose() } else if m.errors > 0 { amber() } else { accent() })),
+                batatui.span("  ·  SPEND ", batatui.fg(faint())), batatui.span(if m.cost > 0.0 { money(m.cost) } else { "unpriced" }, batatui.Style { fg: amber(), add: BOLD }),
+                batatui.span("  ·  ${unit_money(cost_per_call_val(m.cost, m.calls))}/call", batatui.fg(muted())),
+            ])
+        } else {
+            batatui.rich([
+                batatui.span("CALLS ", batatui.fg(faint())), batatui.span(commas(m.calls), batatui.Style { fg: text(), add: BOLD }),
+                batatui.span("   ERRORS ", batatui.fg(faint())), batatui.span("${commas(m.errors)} (${pct1(er)})", batatui.fg(if er >= 10.0 { rose() } else if m.errors > 0 { amber() } else { accent() })),
+                batatui.span("   RETRIED ", batatui.fg(faint())), batatui.span(commas(m.retried), batatui.fg(text())),
+                batatui.span("   SPEND ", batatui.fg(faint())), batatui.span(if m.cost > 0.0 { money(m.cost) } else { "unpriced" }, batatui.Style { fg: amber(), add: BOLD }),
+                batatui.span("   COST / CALL ", batatui.fg(faint())), batatui.span(unit_money(cost_per_call_val(m.cost, m.calls)), batatui.fg(text())),
+            ])
+        }
+        b.paint(inner.row(1), batatui.Style { bg: surface() })
+        r1.render(inner.row(1), mut b)
+    }
+    // Row 2 — token anatomy.
+    if inner.h >= 3 {
+        let r2 = if narrow {
+            batatui.rich([
+                batatui.span("TOKENS ", batatui.fg(faint())), batatui.span(human(tok), batatui.Style { fg: violet(), add: BOLD }),
+                batatui.span("  ·  in ${human(m.input)}  ·  out ${human(m.output)}  ·  cache ${human(m.cache_read)} read", batatui.fg(muted())),
+            ])
+        } else {
+            batatui.rich([
+                batatui.span("TOKENS ", batatui.fg(faint())), batatui.span(human(tok), batatui.Style { fg: violet(), add: BOLD }),
+                batatui.span("  ·  in ${human(m.input)}  ·  out ${human(m.output)}  ·  reasoning ${human(m.reasoning)}  ·  ${commas(tokens_per_call_val(tok, m.calls))} tok/call", batatui.fg(muted())),
+                batatui.span("   CACHE READ ", batatui.fg(faint())), batatui.span(human(m.cache_read), batatui.fg(sky())),
+            ])
+        }
+        r2.render(inner.row(2), mut b)
+    }
+    // Row 3 — share anatomy.
+    if inner.h >= 4 {
+        let spend_share = if usage.cost > 0.0 { m.cost / usage.cost * 100.0 } else { 0.0 }
+        let call_share = if usage.calls > 0 { m.calls.to_f64() / usage.calls.to_f64() * 100.0 } else { 0.0 }
+        let tok_share = if total_tok > 0 { tok.to_f64() / total_tok.to_f64() * 100.0 } else { 0.0 }
+        let r3 = "PERIOD SHARE   spend ${pct1(spend_share)}  ·  calls ${pct1(call_share)}  ·  tokens ${pct1(tok_share)}"
+        if m.unpriced > 0 { r3 = "${r3}  ·  ${commas(m.unpriced)} unpriced calls" }
+        if m.timed > 0 { r3 = "${r3}  ·  timed ${commas(m.timed)}" }
+        let _ = b.write(inner.row(3), clip(r3, inner.w), batatui.fg(muted()))
+    }
+    // Row 4 — visual share meters.
+    if inner.h >= 5 {
+        let spend_share = clamp01(if usage.cost > 0.0 { m.cost / usage.cost } else { 0.0 })
+        let call_share = clamp01(if usage.calls > 0 { m.calls.to_f64() / usage.calls.to_f64() } else { 0.0 })
+        let tok_share = clamp01(if total_tok > 0 { tok.to_f64() / total_tok.to_f64() } else { 0.0 })
+        let y = inner.y + 4
+        let third = (sub(inner.w, 4)) / 3
+        meter(mut b, inner.x, y, third, "SPEND", spend_share, amber())
+        meter(mut b, inner.x + third + 2, y, third, "CALLS", call_share, pcol)
+        meter(mut b, inner.x + (third + 2) * 2, y, third, "TOKENS", tok_share, violet())
+    }
+}
+
+fn meter(mut b: batatui.Buffer, x: u64, y: u64, w: u64, label: str, frac: f64, col: batatui.Color) {
+    if w < 12 { return }
+    let lbl = "$label "
+    let lw = batatui.width(lbl)
+    let pct_txt = pct0(frac * 100.0)
+    let pw = batatui.width(pct_txt)
+    let _ = b.write(batatui.rect(x, y, lw, 1), lbl, batatui.fg(faint()))
+    let bar_w = sub(w, lw + pw + 2)
+    draw_bar(mut b, x + lw, y, bar_w, frac, col)
+    let _ = b.write(batatui.rect(x + lw + bar_w + 1, y, pw, 1), pct_txt, batatui.fg(muted()))
+}
+
+fn cost_per_call_val(cost: f64, calls: u64) -> f64 {
+    if calls == 0 { 0.0 } else { cost / calls.to_f64() }
+}
+
+fn tokens_per_call_val(tok: u64, calls: u64) -> u64 {
+    if calls == 0 { 0 } else { tok / calls }
+}
+
+pub fn draw_models(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    if area.w < 20 || area.h < 6 { return }
+    let snap = d.snapshot()
+    let w = area.w
+    let h = area.h
+    let _ = now
+    let compact = w < 100 || h < 28
+    if compact {
+        let has_dossier = h >= 20
+        let dossier_h: u64 = if h >= 30 { 7 } else { 5 }
+        let main_h = if has_dossier { sub(sub(h, dossier_h), 1) } else { h }
+        draw_model_table(mut b, batatui.rect(area.x, area.y, w, main_h), snap.clone(), d, "01", true)
+        if has_dossier {
+            draw_dossier(mut b, batatui.rect(area.x, area.y + main_h + 1, w, dossier_h), snap.clone(), d)
+        }
+        return
+    }
+    let mix_h: u64 = if h >= 36 { 6 } else { 5 }
+    let dossier_h: u64 = if h >= 32 { 7 } else { 5 }
+    let main_h = sub(sub(sub(h, mix_h), 1 + dossier_h), 1)
+    if main_h < 7 {
+        // Extremely short but wide: drop the mix panel rather than crush the table.
+        let mh = sub(sub(h, dossier_h), 1)
+        draw_model_table(mut b, batatui.rect(area.x, area.y, w, mh), snap.clone(), d, "02", true)
+        draw_dossier(mut b, batatui.rect(area.x, area.y + mh + 1, w, dossier_h), snap.clone(), d)
+        return
+    }
+    draw_provider_mix(mut b, batatui.rect(area.x, area.y, w, mix_h), snap.clone())
+    draw_model_table(mut b, batatui.rect(area.x, area.y + mix_h + 1, w, main_h), snap.clone(), d, "02", true)
+    draw_dossier(mut b, batatui.rect(area.x, area.y + mix_h + 1 + main_h + 1, w, dossier_h), snap.clone(), d)
+}

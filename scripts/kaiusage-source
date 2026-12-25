@@ -1,0 +1,44 @@
+#!/bin/sh
+# kaiusage-source — restricted source-host entrypoint for KAIUSAGE.
+#
+# Install this on the machine that runs aiusage (the "tracker host"), then
+# authorize a dedicated client key with a forced command pointing here:
+#
+#   restrict,command="/home/USER/.local/bin/kaiusage-source" ssh-ed25519 AAAA... kaiusage-client
+#
+# The wrapper ignores the requested SSH command entirely, so the key can do
+# nothing but emit the four-period marker protocol the dashboard expects.
+# It is also safe to run directly for diagnostics.
+set -eu
+
+BIN=${KAIUSAGE_SOURCE_BIN:-}
+if [ -z "$BIN" ]; then
+  BIN=$(command -v aiusage 2>/dev/null || printf '%s' "$HOME/.local/bin/aiusage")
+fi
+case $BIN in
+  '~/'*) BIN=$HOME/${BIN#'~/'} ;;
+  '~') BIN=$HOME ;;
+esac
+
+if [ ! -x "$BIN" ]; then
+  echo "kaiusage-source: aiusage binary not executable: $BIN" >&2
+  exit 127
+fi
+
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+fail=0
+("$BIN" --json --period today  > "$d/today") & p_today=$!
+("$BIN" --json --period 7d     > "$d/week")  & p_week=$!
+("$BIN" --json --period 30d    > "$d/month") & p_month=$!
+("$BIN" --json --period all    > "$d/all")   & p_all=$!
+wait $p_today || fail=1
+wait $p_week  || fail=1
+wait $p_month || fail=1
+wait $p_all   || fail=1
+[ "$fail" -eq 0 ] || exit 1
+
+for key in today week month all; do
+  printf '\n@@KAIUSAGE:%s@@\n' "$key"
+  cat "$d/$key"
+done

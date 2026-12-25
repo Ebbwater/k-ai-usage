@@ -1,0 +1,359 @@
+namespace kaiusage
+
+// Agents: derived unit economics, an interactive agent leaderboard, the account
+// ledger, token anatomy and error forensics.
+
+fn eff_index(tile: u64, n: u64) -> u64 {
+    if n >= 6 { return tile }
+    if n == 4 { match tile { 0 => 0, 1 => 1, 2 => 2, _ => 4 } }
+    else if n == 3 { tile }
+    else { if tile == 0 { 0 } else { 2 } }
+}
+
+fn eff_count(inner_w: u64) -> u64 {
+    if inner_w >= 120 { 6 } else if inner_w >= 84 { 4 } else if inner_w >= 56 { 3 } else { 2 }
+}
+
+fn draw_efficiency(mut b: batatui.Buffer, area: batatui.Rect, usage: Usage) {
+    let inner = panel(mut b, area, "01", "EFFICIENCY // DERIVED", accent(), if area.w >= 56 { "unit economics" } else { "" }, false)
+    if inner.w < 20 || inner.h < 3 { return }
+    let n = eff_count(inner.w)
+    let gap: u64 = 2
+    let tw = (sub(inner.w, gap * (n - 1))) / n
+    let tok = tokens_total(usage.clone())
+    let er = pct_errors(usage.calls, usage.errors)
+    let rr = retry_rate(usage.clone())
+    let x = inner.x
+    for t in 0..n {
+        let idx = eff_index(t, n)
+        let w = tw + if t + 1 == n { sub(inner.w, tw * n + gap * (n - 1)) } else { 0 }
+        let (label, value, sub_txt, col) = match idx {
+            0 => ("TOKENS / CALL", human(tokens_per_call(usage.clone())), "${human(tok)} input + output", violet())
+            1 => ("SPEND / CALL", money(cost_per_call(usage.clone())), "blended unit cost", amber())
+            2 => ("CACHE HIT RATE", pct0(cache_hit_rate(usage.clone())), "${human(usage.cache_read)} cache read", sky())
+            3 => ("RETRY RATE", pct1(rr), "${commas(usage.retried)} retried calls", if rr >= 10.0 { amber() } else { muted() })
+            4 => ("ERROR RATE", if er >= 0.1 && er < 10.0 { pct2(er) } else { pct1(er) }, "${commas(usage.errors)} of ${commas(usage.calls)} calls", if er >= 10.0 { rose() } else if er >= 2.0 { amber() } else { accent() })
+            _ => ("UNPRICED CALLS", commas(usage.unpriced), if usage.unpriced > 0 { "excluded from spend" } else { "every call priced" }, if usage.unpriced > 0 { amber() } else { accent() })
+        }
+        if t > 0 && w > 0 {
+            for ry in 0..min(inner.h, 3) { b.set(x - 2, inner.y + ry, "│", batatui.fg(ghost())) }
+        }
+        let lw = clip("$label", w)
+        b.set(x, inner.y, "●", batatui.fg(col))
+        let _ = b.write(batatui.rect(x + 2, inner.y, sub(w, 2), 1), clip(label, sub(w, 2)), batatui.Style { fg: faint(), add: BOLD })
+        let _ = b.write(batatui.rect(x, inner.y + 1, w, 1), clip(value, w), batatui.Style { fg: col, add: BOLD })
+        if inner.h >= 3 {
+            let _ = b.write(batatui.rect(x, inner.y + 2, w, 1), clip(sub_txt, w), batatui.fg(muted()))
+        }
+        let _ = lw
+        x += w + gap
+    }
+}
+
+fn draw_agent_panel(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Dashboard) {
+    let usage = snap.usage.clone()
+    let agents = agents_ranked(usage.clone())
+    let right = if area.w >= 48 {
+        if area.h <= 9 { "${agents.len()} agents · J/K scroll".clone() } else { "${agents.len()} agents · J/K selects".clone() }
+    } else { "" }
+    let inner = panel(mut b, area, "02", "AGENT LOAD", amber(), right, false)
+    if inner.w < 20 || inner.h < 3 { return }
+    if agents.is_empty() {
+        let _ = b.write(inner.row(0), "No agent attribution in this period.", batatui.fg(muted()))
+        return
+    }
+    let total_calls = max(1, usage.calls)
+    let total_spend = if usage.cost > 0.0 { usage.cost } else { 1.0 }
+    let total_tok = max(1, tokens_total(usage.clone()))
+    let max_calls = max(1, agents[0].calls)
+    let sel = min(d.agent_sel, agents.len() - 1)
+    let n = agents.len()
+
+    // Column geometry.
+    let cost_w: u64 = 8
+    let tok_w: u64 = 7
+    let calls_w: u64 = 7
+    let cost_x = sub(inner.right(), cost_w)
+    let tok_x = sub(cost_x, 1 + tok_w)
+    let calls_x = sub(tok_x, 1 + calls_w)
+    let name_x = inner.x + 3
+    let name_w = sub(calls_x, name_x + 1)
+    // Header.
+    let hy = inner.y
+    let head = batatui.fg(faint())
+    let _ = b.write(batatui.rect(name_x, hy, max(4, name_w), 1), "AGENT", head)
+    let _ = b.write(batatui.rect(calls_x, hy, calls_w, 1), pad_left("CALLS", calls_w), head)
+    let _ = b.write(batatui.rect(tok_x, hy, tok_w, 1), pad_left("TOKENS", tok_w), head)
+    let _ = b.write(batatui.rect(cost_x, hy, cost_w, 1), pad_left("SPEND", cost_w), head)
+    let avail = sub(inner.h, 1)
+    if avail < 2 { return }
+    let spacing: u64 = if avail >= n * 3 + 2 { 1 } else { 0 }
+    let step = 2 + spacing
+    let rows_vis = avail / step
+    if rows_vis == 0 { rows_vis = 1 }
+    let detail_rows: u64 = 3
+    let want_detail = n <= 40 && avail >= min(n, rows_vis) * step + detail_rows
+    let list_h = sub(avail, if want_detail { detail_rows } else { 0 })
+    rows_vis = list_h / step
+    if rows_vis == 0 { rows_vis = 1 }
+    let offset: u64 = 0
+    if sel >= rows_vis { offset = sel - rows_vis + 1 }
+    if offset + rows_vis > n { offset = sub(n, rows_vis) }
+    let top = min(n, offset + rows_vis)
+    for idx in offset..top {
+        let a = agents[idx].clone()
+        let y = inner.y + 1 + (idx - offset) * step
+        let selected = idx == sel
+        if selected {
+            b.paint(batatui.rect(inner.x, y, inner.w, 2), batatui.Style { bg: surface2() })
+            b.set(inner.x, y, "▌", batatui.fg(accent()))
+        }
+        let col = agent_color(a.id.clone())
+        draw_dot(mut b, inner.x + 1, y, col)
+        let id = a.id.clone()
+        let display = if a.name.is_empty() || a.name == a.id { "" } else { a.name.clone() }
+        let id_txt = clip(id.clone(), name_w)
+        let id_w = batatui.width(id_txt)
+        let _ = b.write(batatui.rect(name_x, y, min(name_w, id_w), 1), id_txt, batatui.Style { fg: if selected { accent() } else { text() }, add: BOLD })
+        if !display.is_empty() && name_w > id_w + 3 {
+            let dx = name_x + id_w + 2
+            let _ = b.write(batatui.rect(dx, y, sub(calls_x, dx + 1), 1), clip(display, sub(calls_x, dx + 2)), batatui.fg(if selected { muted() } else { faint() }))
+        }
+        let _ = b.write(batatui.rect(calls_x, y, calls_w, 1), pad_left(commas(a.calls), calls_w), batatui.fg(text()))
+        let _ = b.write(batatui.rect(tok_x, y, tok_w, 1), pad_left(human(a.input + a.output), tok_w), batatui.fg(muted()))
+        let cost_txt = if a.cost > 0.0 { money_compact(a.cost) } else { "—" }
+        let _ = b.write(batatui.rect(cost_x, y, cost_w, 1), pad_left(cost_txt, cost_w), batatui.fg(if a.cost > 0.0 { amber() } else { faint() }))
+
+        let by = y + 1
+        let er = pct_errors(a.calls, a.errors)
+        let meta = "${pct1(er)} errors · ${commas(a.retried)} retried"
+        let meta_w = min(batatui.width(meta), sub(inner.w, 22))
+        let bar_x = inner.x + 3
+        let bar_w = sub(inner.w, 3 + meta_w + 2)
+        if bar_w >= 2 {
+            draw_bar(mut b, bar_x, by, bar_w, ratio_u(a.calls, max_calls), col)
+        }
+        let _ = b.write(batatui.rect(inner.right() - meta_w, by, meta_w, 1), clip(meta, meta_w), batatui.fg(if er >= 10.0 { rose() } else if selected { muted() } else { faint() }))
+    }
+    if want_detail && top >= n {
+        let a = agents[sel].clone()
+        let rule_y = inner.bottom() - 3
+        rule(mut b, inner.x, rule_y, inner.w, ghost())
+        let tok_a = a.input + a.output
+        let er = pct_errors(a.calls, a.errors)
+        let l1 = "SELECTED  ${a.id}  ·  ${commas(a.calls)} calls  ·  ${commas(a.errors)} err (${pct1(er)})  ·  ${commas(a.retried)} retries"
+        let _ = b.write(inner.row(inner.h - 2), clip(l1, inner.w), batatui.fg(muted()))
+        let l2 = "SHARE  spend ${pct1(a.cost / total_spend * 100.0)}  ·  calls ${pct1(a.calls.to_f64() / total_calls.to_f64() * 100.0)}  ·  tokens ${pct1(tok_a.to_f64() / total_tok.to_f64() * 100.0)}  ·  ${unit_money(cost_per_call_val(a.cost, a.calls))}/call"
+        let _ = b.write(inner.row(inner.h - 1), clip(l2, inner.w), batatui.fg(faint()))
+    }
+}
+
+fn draw_account_panel(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, _d: Dashboard) {
+    let usage = snap.usage.clone()
+    let accounts = accounts_ranked(usage.clone())
+    let right = if area.w >= 52 { "${accounts.len()} accounts · top by spend" } else if area.w >= 40 { "${accounts.len()} accounts" } else { "" }
+    let inner = panel(mut b, area, "03", "ACCOUNT LEDGER", sky(), right, false)
+    if inner.w < 20 || inner.h < 3 { return }
+    if accounts.is_empty() {
+        let _ = b.write(inner.row(0), "No account attribution in this period.", batatui.fg(muted()))
+        return
+    }
+    let n = accounts.len()
+    let total_spend = if usage.cost > 0.0 { usage.cost } else { 1.0 }
+    let total_tok = max(1, tokens_total(usage.clone()))
+    let max_cost: f64 = if accounts[0].cost > 0.0 { accounts[0].cost } else { 1.0 }
+    let cost_w: u64 = 8
+    let tok_w: u64 = 7
+    let calls_w: u64 = 7
+    let cost_x = sub(inner.right(), cost_w)
+    let tok_x = sub(cost_x, 1 + tok_w)
+    let calls_x = sub(tok_x, 1 + calls_w)
+    let name_x = inner.x + 2
+    let name_w = sub(calls_x, name_x + 1)
+    let hy = inner.y
+    let head = batatui.fg(faint())
+    let _ = b.write(batatui.rect(name_x, hy, max(4, name_w), 1), "ACCOUNT / PLAN", head)
+    let _ = b.write(batatui.rect(calls_x, hy, calls_w, 1), pad_left("CALLS", calls_w), head)
+    let _ = b.write(batatui.rect(tok_x, hy, tok_w, 1), pad_left("TOKENS", tok_w), head)
+    let _ = b.write(batatui.rect(cost_x, hy, cost_w, 1), pad_left("SPEND", cost_w), head)
+    let avail = sub(inner.h, 1)
+    if avail < 2 { return }
+    let spacing: u64 = if avail >= n * 3 + 2 { 1 } else { 0 }
+    let step = 2 + spacing
+    let footer_rows: u64 = 3
+    let want_footer = avail >= n * step + footer_rows
+    let list_h = sub(avail, if want_footer { footer_rows } else { 0 })
+    let rows_vis = list_h / step
+    if rows_vis == 0 { rows_vis = 1 }
+    let top = min(n, rows_vis)
+    for idx in 0..top {
+        let a = accounts[idx].clone()
+        let y = inner.y + 1 + idx * step
+        let col = provider_color(a.provider.clone())
+        draw_dot(mut b, inner.x, y, col)
+        let acct = clip(a.account.clone(), name_w)
+        let acct_w = batatui.width(acct)
+        let _ = b.write(batatui.rect(name_x, y, min(name_w, acct_w), 1), acct, batatui.Style { fg: text(), add: BOLD })
+        let plan = provider_label(a.provider.clone())
+        if name_w > acct_w + 3 {
+            let dx = name_x + acct_w + 2
+            let _ = b.write(batatui.rect(dx, y, sub(calls_x, dx + 1), 1), clip(plan, sub(calls_x, dx + 2)), batatui.fg(faint()))
+        }
+        let _ = b.write(batatui.rect(calls_x, y, calls_w, 1), pad_left(commas(a.calls), calls_w), batatui.fg(text()))
+        let _ = b.write(batatui.rect(tok_x, y, tok_w, 1), pad_left(human(a.input + a.output), tok_w), batatui.fg(muted()))
+        let cost_txt = if a.cost > 0.0 { money_compact(a.cost) } else { "—" }
+        let _ = b.write(batatui.rect(cost_x, y, cost_w, 1), pad_left(cost_txt, cost_w), batatui.fg(if a.cost > 0.0 { amber() } else { faint() }))
+
+        let by = y + 1
+        let er = pct_errors(a.calls, a.errors)
+        let spend_share = clamp01(a.cost / total_spend)
+        let meta = "${pct1(spend_share * 100.0)} of spend · ${commas(a.errors)} err (${pct1(er)})"
+        let meta_w = min(batatui.width(meta), sub(inner.w, 20))
+        let bar_x = inner.x + 2
+        let bar_w = sub(inner.w, 2 + meta_w + 2)
+        if bar_w >= 2 {
+            draw_bar(mut b, bar_x, by, bar_w, clamp01(a.cost / max_cost), col)
+        }
+        let _ = b.write(batatui.rect(inner.right() - meta_w, by, meta_w, 1), clip(meta, meta_w), batatui.fg(if er >= 10.0 { rose() } else { faint() }))
+    }
+    if want_footer && top >= n {
+        let rule_y = inner.bottom() - 3
+        rule(mut b, inner.x, rule_y, inner.w, ghost())
+        let top_acct = accounts[0].clone()
+        let l1 = "TOP  ${clip(top_acct.account.clone(), 28)}  ·  ${pct1(top_acct.cost / total_spend * 100.0)} of spend  ·  ${commas(top_acct.calls)} calls"
+        let _ = b.write(inner.row(inner.h - 2), clip(l1, inner.w), batatui.fg(muted()))
+        let aggs = provider_aggs(usage.clone())
+        let top_prov = if aggs.is_empty() { "—".clone() } else { aggs[0].label.clone() }
+        let top_share = if aggs.is_empty() || usage.cost <= 0.0 { 0.0 } else { aggs[0].cost / usage.cost * 100.0 }
+        let l2 = "${top_prov} is ${pct1(top_share)} of spend  ·  ${aggs.len()} providers  ·  ${commas(usage.retried)} retried calls"
+        let _ = b.write(inner.row(inner.h - 1), clip(l2, inner.w), batatui.fg(faint()))
+    }
+    let _ = total_tok
+}
+
+fn draw_token_anatomy(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot) {
+    let usage = snap.usage.clone()
+    let inner = panel(mut b, area, "04", "TOKEN ANATOMY", violet(), if area.w >= 52 { "volume" } else { "" }, false)
+    if inner.w < 20 || inner.h < 2 { return }
+    let tok_in = usage.input
+    let tok_out = usage.output
+    let cache = usage.cache_read
+    let reason = usage.reasoning
+    let peak = max(max(max(tok_in, tok_out), max(cache, reason)), 1)
+    let labels = ["input", "output", "cache read", "reasoning"]
+    let values = [tok_in, tok_out, cache, reason]
+    let cols = [sky(), violet(), accent(), amber()]
+    let rows = min(4, sub(inner.h, if inner.h >= 6 { 3 } else { 0 }))
+    let label_w: u64 = 11
+    let val_w: u64 = 8
+    let bar_w = sub(inner.w, label_w + val_w + 2)
+    for i in 0..rows {
+        let y = inner.y + i
+        let _ = b.write(batatui.rect(inner.x, y, label_w, 1), pad_right(labels[i], label_w), batatui.fg(muted()))
+        draw_bar(mut b, inner.x + label_w, y, bar_w, ratio_u(values[i], peak), cols[i])
+        let _ = b.write(batatui.rect(inner.right() - val_w, y, val_w, 1), pad_left(human(values[i]), val_w), batatui.fg(text()))
+    }
+    if inner.h >= 6 {
+        let rule_y = inner.bottom() - 3
+        rule(mut b, inner.x, rule_y, inner.w, ghost())
+        let ratio_x = if tok_in == 0 { 0.0 } else { cache.to_f64() / tok_in.to_f64() }
+        let l1 = "cache read is ${fixed(ratio_x, 1, 10)}× input  ·  ${pct0(cache_hit_rate(usage.clone()))} cache hit rate  ·  ${human(usage.cache_write)} cache written"
+        let _ = b.write(inner.row(inner.h - 2), clip(l1, inner.w), batatui.fg(muted()))
+        let rs = if tok_out == 0 { 0.0 } else { reason.to_f64() / tok_out.to_f64() * 100.0 }
+        let l2 = "reasoning is ${pct1(rs)} of output  ·  billed tokens = input + output = ${human(tokens_total(usage.clone()))}"
+        let _ = b.write(inner.row(inner.h - 1), clip(l2, inner.w), batatui.fg(faint()))
+    }
+}
+
+fn draw_error_forensics(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot) {
+    let usage = snap.usage.clone()
+    let inner = panel(mut b, area, "05", "ERROR FORENSICS", rose(), if area.w >= 52 { "${commas(usage.errors)} errors" } else { "" }, false)
+    if inner.w < 20 || inner.h < 2 { return }
+    let rate = pct_errors(usage.calls, usage.errors)
+    let summary = "${commas(usage.errors)} errors across ${commas(usage.calls)} calls  ·  ${pct2(rate)} error rate  ·  ${commas(usage.retried)} retried"
+    let _ = b.write(inner.row(0), clip(summary, inner.w), batatui.fg(muted()))
+    if usage.errors == 0 {
+        let _ = b.write(inner.row(1), "No errors recorded in this period. Every route answered.", batatui.fg(accent()))
+        return
+    }
+    let models = models_ranked(usage.clone(), 3)
+    let with_err: Vec<ModelRow> = []
+    for m in models { if m.errors > 0 { with_err.push(m.clone()) } }
+    let top = min(3, with_err.len())
+    let max_err: u64 = if with_err.is_empty() { 1 } else { max(1, with_err[0].errors) }
+    let name_w = std.num.clamp(inner.w * 34 / 100, 14, 28)
+    let right_w: u64 = 19
+    let bar_w = sub(inner.w, 2 + name_w + 1 + right_w + 1)
+    for i in 0..top {
+        let m = with_err[i].clone()
+        let y = inner.y + 1 + i
+        if y >= inner.bottom() { break }
+        let pcol = provider_color(m.provider.clone())
+        draw_dot(mut b, inner.x, y, pcol)
+        let _ = b.write(batatui.rect(inner.x + 2, y, name_w, 1), clip(m.name.clone(), name_w), batatui.Style { fg: text(), add: BOLD })
+        let meta = "${commas(m.errors)} err · ${pct1(pct_errors(m.calls, m.errors))} rate"
+        if bar_w >= 3 {
+            draw_bar(mut b, inner.x + 2 + name_w + 1, y, bar_w, ratio_u(m.errors, max_err), rose())
+        }
+        let _ = b.write(batatui.rect(inner.right() - right_w, y, right_w, 1), pad_left(clip(meta, right_w), right_w), batatui.fg(rose()))
+    }
+    if inner.h >= 6 {
+        rule(mut b, inner.x, inner.bottom() - 2, inner.w, ghost())
+        // Keep the last column clear: place insight in the final inner row.
+    }
+    if inner.h >= 6 {
+        // Highest error rate among routes with a meaningful sample size.
+        let worst: Option<ModelRow> = .None
+        let worst_rate: f64 = 0.0
+        for m in models.clone() {
+            if m.calls < 20 || m.errors == 0 { continue }
+            let r = pct_errors(m.calls, m.errors)
+            if r > worst_rate { worst_rate = r; worst = .Some(m.clone()) }
+        }
+        let insight = match worst {
+            .Some(m) => "Rate leader (≥20 calls): ${clip(m.name.clone(), 16)} ${pct1(worst_rate)}  ·  volume: ${clip(with_err[0].name.clone(), 16)} ${commas(with_err[0].errors)} err"
+            .None => "Volume leader: ${clip(with_err[0].name.clone(), 20)} · ${commas(with_err[0].errors)} errors".clone()
+        }
+        let _ = b.write(inner.row(inner.h - 1), clip(insight, inner.w), batatui.fg(faint()))
+    }
+}
+
+pub fn draw_agents(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    if area.w < 20 || area.h < 8 { return }
+    let snap = d.snapshot()
+    let w = area.w
+    let h = area.h
+    let _ = now
+    let eff_h: u64 = if h >= 16 { 5 } else { 4 }
+    let bottom_h: u64 = 0
+    if w >= 100 && h >= 35 { bottom_h = if h >= 40 { 10 } else { 8 } }
+    let main_h = sub(sub(sub(h, eff_h), 1), if bottom_h > 0 { bottom_h + 1 } else { 0 })
+    if main_h < 8 {
+        bottom_h = 0
+        main_h = sub(sub(h, eff_h), 1)
+    }
+    draw_efficiency(mut b, batatui.rect(area.x, area.y, w, eff_h), snap.usage.clone())
+    let my = area.y + eff_h + 1
+    if main_h >= 4 {
+        if w >= 104 {
+            let lw = w * 45 / 100
+            draw_agent_panel(mut b, batatui.rect(area.x, my, lw, main_h), snap.clone(), d)
+            draw_account_panel(mut b, batatui.rect(area.x + lw + 1, my, sub(sub(w, lw), 1), main_h), snap.clone(), d)
+        } else {
+            let agents_h = max(4, main_h / 2)
+            draw_agent_panel(mut b, batatui.rect(area.x, my, w, agents_h), snap.clone(), d)
+            let rest = sub(main_h, agents_h + 1)
+            if rest >= 4 {
+                draw_account_panel(mut b, batatui.rect(area.x, my + agents_h + 1, w, rest), snap.clone(), d)
+            }
+        }
+    }
+    if bottom_h > 0 {
+        let by = my + main_h + 1
+        if by + bottom_h <= area.bottom() {
+            let lw = w * 50 / 100
+            draw_token_anatomy(mut b, batatui.rect(area.x, by, lw, bottom_h), snap.clone())
+            draw_error_forensics(mut b, batatui.rect(area.x + lw + 1, by, sub(sub(w, lw), 1), bottom_h), snap.clone())
+        }
+    }
+}

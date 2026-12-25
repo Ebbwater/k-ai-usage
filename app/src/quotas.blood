@@ -1,0 +1,288 @@
+namespace kaiusage
+
+// Quotas: severity-sorted subscription cards with used meters, reset countdowns
+// and exact UTC reset instants. Auth errors, empty plans and credit balances
+// get first-class cards instead of being folded into silence.
+
+pub fn card_height(card: QuotaCard, compact: bool) -> u64 {
+    if card.kind != 0 { return 4 }
+    let bal: u64 = if card.balance.is_empty() { 0 } else { 1 }
+    if compact { card.windows.len() + 2 + bal } else { card.windows.len() * 2 + 2 + bal }
+}
+
+fn quota_card_frame(mut b: batatui.Buffer, area: batatui.Rect, card: QuotaCard) -> batatui.Rect {
+    if area.w < 16 || area.h < 3 { return batatui.Rect {} }
+    let pcol = provider_color(card.provider.clone())
+    let (right_txt, right_col) = if card.kind == 0 {
+        if card.worst >= 100.0 { ("EXHAUSTED", rose()) }
+        else if card.worst >= 80.0 { ("${pct0(card.worst)} USED", orange()) }
+        else { ("${pct0(card.worst)} USED", severity(card.worst)) }
+    } else if card.kind == 1 { ("RE-AUTH", rose()) }
+    else if card.kind == 2 { ("NO WINDOWS", muted()) }
+    else { ("CREDIT", amber()) }
+    let right_w = batatui.width(" $right_txt ")
+    let left_room = sub(area.w, right_w + 5)
+    let raw_label = if card.kind != 0 && !card.account.is_empty() { "${card.label} · ${card.account}".clone() } else { card.label.clone() }
+    let label_txt = raw_label.clone()
+    let plan_txt = ""
+    if card.kind == 0 {
+        let plan_clean = card.plan.clone()
+        if plan_clean == "plan" || plan_clean == "subscription" { plan_clean = "" }
+        let label_room = if plan_clean.is_empty() { left_room } else { min(left_room * 2 / 3, left_room) }
+        label_txt = clip(raw_label.clone(), max(6, label_room))
+        let plan_room = sub(left_room, batatui.width(label_txt) + 2)
+        if !plan_clean.is_empty() && plan_room >= 5 {
+            plan_txt = clip(plan_clean, plan_room)
+        }
+    } else {
+        label_txt = clip(raw_label.clone(), max(6, left_room))
+    }
+    let left_spans: Vec<batatui.Span> = [
+        batatui.span(" ", batatui.fg(surface())),
+        batatui.span("● ", batatui.fg(pcol)),
+        batatui.span(label_txt, batatui.Style { fg: text(), add: BOLD }),
+    ]
+    if !plan_txt.is_empty() {
+        left_spans.push(batatui.span("  $plan_txt", batatui.fg(muted())))
+    }
+    left_spans.push(batatui.span(" ", batatui.Style { bg: surface() }))
+    let left = batatui.rich(move left_spans)
+    let right_line = batatui.line(" $right_txt ")
+    right_line.alignment = .Some(.Right)
+    right_line.style = batatui.Style { fg: right_col, bg: surface(), add: BOLD }
+    let hot = card.worst >= 95.0
+    let block = batatui.Block {
+        titles: [left, right_line]
+        kind: .Rounded
+        style: batatui.Style { fg: text(), bg: surface() }
+        border_style: batatui.fg(if hot { line_hot() } else { line() })
+        padding: batatui.Padding { left: 1, right: 1 }
+    }
+    block.render(area, mut b)
+    block.inner(area)
+}
+
+fn draw_window_line(mut b: batatui.Buffer, inner: batatui.Rect, y: u64, w: CardWin, now: i64) {
+    let sev = severity(w.used)
+    let pct_txt = pct1(w.used)
+    let pct_w: u64 = 6
+    let reset_txt = countdown(w.reset.clone(), now)
+    let reset_w: u64 = 8
+    let bar_w = std.num.clamp(inner.w / 3, 8, 24)
+    let name_w = sub(inner.w, bar_w + pct_w + reset_w + 3)
+    let _ = b.write(batatui.rect(inner.x, y, name_w, 1), pad_right(clip(w.name.clone(), name_w), name_w), batatui.Style { fg: if w.used >= 80.0 { text() } else { muted() }, add: if w.used >= 80.0 { BOLD } else { 0 } })
+    let bx = inner.x + name_w + 1
+    draw_bar(mut b, bx, y, bar_w, w.used / 100.0, sev)
+    let px = bx + bar_w + 1
+    let _ = b.write(batatui.rect(px, y, pct_w, 1), pad_left(clip(pct_txt, pct_w), pct_w), batatui.Style { fg: sev, add: BOLD })
+    let rx = px + pct_w
+    let _ = b.write(batatui.rect(rx, y, reset_w, 1), pad_left(clip(reset_txt, reset_w), reset_w), batatui.fg(if w.used >= 80.0 { sev } else { faint() }))
+}
+
+fn draw_window_meta(mut b: batatui.Buffer, inner: batatui.Rect, y: u64, w: CardWin) {
+    let line_text = "resets ${reset_stamp_opt(w.reset.clone())}".clone()
+    if !w.display.is_empty() {
+        line_text.push("  ·  ${w.display}")
+    }
+    // Add context for windows with no reset timestamp.
+    if w.reset is .None && w.display.is_empty() {
+        line_text = "rolling window  ·  no reset reported by gateway".clone()
+    }
+    let _ = b.write(batatui.rect(inner.x + 1, y, sub(inner.w, 1), 1), clip(line_text, sub(inner.w, 1)), batatui.fg(faint()))
+}
+
+fn draw_quota_card(mut b: batatui.Buffer, area: batatui.Rect, card: QuotaCard, compact: bool, now: i64) {
+    let inner = quota_card_frame(mut b, area, card.clone())
+    if inner.w < 12 || inner.h == 0 { return }
+    if card.kind == 1 {
+        let row0 = batatui.rich([
+            batatui.span("! ", batatui.Style { fg: rose(), add: BOLD }),
+            batatui.span(clip(card.error.clone(), sub(inner.w, 2)), batatui.Style { fg: rose(), add: BOLD }),
+        ])
+        row0.render(inner.row(0), mut b)
+        if inner.h >= 2 {
+            let hint = "Quota read failed; usage tracking continues. Re-authenticate in magpie."
+            let _ = b.write(inner.row(1), clip(hint, inner.w), batatui.fg(muted()))
+        }
+        return
+    }
+    if card.kind == 2 {
+        let _ = b.write(inner.row(0), "No quota windows reported.", batatui.fg(muted()))
+        if inner.h >= 2 {
+            let _ = b.write(inner.row(1), clip("The account is connected, but this plan exposes no meter.", inner.w), batatui.fg(faint()))
+        }
+        return
+    }
+    if card.kind == 3 {
+        let row0 = batatui.rich([
+            batatui.span(card.balance.clone(), batatui.Style { fg: amber(), add: BOLD }),
+            batatui.span("  credit balance", batatui.fg(muted())),
+        ])
+        row0.render(inner.row(0), mut b)
+        if inner.h >= 2 {
+            let _ = b.write(inner.row(1), clip("Reported by the gateway; top-up credit outside period spend.", inner.w), batatui.fg(faint()))
+        }
+        return
+    }
+    // Windowed account card.
+    let y = inner.y
+    for w in card.windows {
+        draw_window_line(mut b, inner, y, w.clone(), now)
+        if !compact {
+            draw_window_meta(mut b, inner, y + 1, w)
+            y += 2
+        } else {
+            // Compact card: a reset stamp is too wide, but credit display still fits on the line above.
+            y += 1
+        }
+    }
+    if !card.balance.is_empty() && y < inner.bottom() {
+        let txt = "balance ${card.balance}  ·  credit ledger on gateway"
+        let _ = b.write(batatui.rect(inner.x, y, inner.w, 1), clip(txt, inner.w), batatui.fg(muted()))
+    }
+}
+
+@derive(Copy)
+struct Placement { idx: u64, col: u64, y: u64, h: u64 }
+
+fn quota_place(cards: Vec<QuotaCard>, start: u64, col_h: u64, compact: bool, two_cols: bool) -> (Vec<Placement>, u64) {
+    let out: Vec<Placement> = []
+    let ys: Vec<u64> = [0, 0]
+    if cards.is_empty() { return (out, 0) }
+    let first = min(start, cards.len() - 1)
+    let last = first
+    for i in first..cards.len() {
+        let hc = card_height(cards[i].clone(), compact)
+        let chosen: i64 = -1
+        if two_cols {
+            if ys[0] <= ys[1] {
+                if ys[0] + hc <= col_h { chosen = 0 }
+                else if ys[1] + hc <= col_h { chosen = 1 }
+            } else {
+                if ys[1] + hc <= col_h { chosen = 1 }
+                else if ys[0] + hc <= col_h { chosen = 0 }
+            }
+        } else if ys[0] + hc <= col_h {
+            chosen = 0
+        }
+        if chosen < 0 { break }
+        let c = chosen.to_u64()
+        out.push(Placement { idx: i, col: c, y: ys[c], h: hc })
+        ys[c] += hc + 1
+        last = i + 1
+    }
+    (move out, last)
+}
+
+struct Upcoming { epoch: i64, group: str, window: str, used: f64, display: str, provider: str }
+
+fn draw_upcoming(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, now: i64) {
+    let items: Vec<Upcoming> = []
+    for g in snap.groups.clone() {
+        for w in g.windows.clone() {
+            let .Some(raw) = w.resetsAt else { continue }
+            let ep = parse_epoch(raw) ?? 0
+            if ep > now {
+                items.push(Upcoming { epoch: ep, group: g.label.clone(), window: w.window.clone(), used: w.used ?? 0.0, display: w.display.clone() ?? "", provider: g.provider.clone() })
+            }
+        }
+    }
+    // Soonest first.
+    for i in 1..items.len() {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0 && cur.epoch < items[j - 1].epoch {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = cur
+    }
+    let right = if items.is_empty() { "" } else { "soonest ${min(6, items.len())} of ${items.len()} resets" }
+    let inner = panel(mut b, area, "02", "UPCOMING RESETS", sky(), right, false)
+    if inner.w < 20 || inner.h == 0 { return }
+    if items.is_empty() {
+        let _ = b.write(inner.row(0), "No future reset timestamps were reported.", batatui.fg(muted()))
+        return
+    }
+    let gap: u64 = 2
+    let cols = max(1, min(6, inner.w / 22))
+    let col_w = (sub(inner.w, gap * (cols - 1))) / cols
+    let n = min(cols, items.len())
+    for i in 0..n {
+        let it = items[i].clone()
+        let x = inner.x + i * (col_w + gap)
+        let sev = severity(it.used)
+        let cd = countdown_epoch(it.epoch, now)
+        let pct_txt = pct0(it.used)
+        let pw = batatui.width(pct_txt)
+        let _ = b.write(batatui.rect(x, inner.y, col_w - pw - 1, 1), clip("resets in $cd", max(4, col_w - pw - 1)), batatui.Style { fg: sky(), add: BOLD })
+        let _ = b.write(batatui.rect(x + col_w - pw, inner.y, pw, 1), pct_txt, batatui.Style { fg: sev, add: BOLD })
+        if inner.h >= 2 {
+            let _ = b.write(batatui.rect(x, inner.y + 1, col_w, 1), clip(it.group, col_w), batatui.Style { fg: text(), add: BOLD })
+        }
+        if inner.h >= 3 {
+            let _ = b.write(batatui.rect(x, inner.y + 2, col_w, 1), clip(it.window.clone(), col_w), batatui.fg(muted()))
+        }
+        if inner.h >= 4 {
+            draw_bar(mut b, x, inner.y + 3, col_w, clamp01(it.used / 100.0), sev)
+        }
+        if inner.h >= 5 {
+            let extra = if !it.display.is_empty() { "${it.display} credit".clone() } else { reset_stamp(it.epoch) }
+            let _ = b.write(batatui.rect(x, inner.y + 4, col_w, 1), clip(extra, col_w), batatui.fg(if !it.display.is_empty() { amber() } else { faint() }))
+        }
+        if i > 0 {
+            for ry in 0..min(inner.h, 5) { b.set(x - 1, inner.y + ry, "│", batatui.fg(ghost())) }
+        }
+    }
+}
+
+pub fn draw_quotas(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    if area.w < 20 || area.h < 8 { return }
+    let snap = d.snapshot()
+    let cards = quota_cards(snap.clone())
+    let w = area.w
+    let h = area.h
+    if cards.is_empty() {
+        let inner = panel(mut b, area, "01", "QUOTA RUNWAY", accent(), "", false)
+        if inner.h > 0 { let _ = b.write(inner.row(0), "No subscription or billing data was returned.", batatui.fg(muted())) }
+        return
+    }
+    let show_rail = h >= 24
+    if show_rail { draw_attention(mut b, batatui.rect(area.x, area.y, w, 1), snap.clone()) }
+    let top = area.y + if show_rail { 2 } else { 0 }
+    let total_h = sub(area.bottom(), top)
+    if total_h < 4 { return }
+    let compact = w < 118
+    let two_cols = w >= 88
+    let gap_x: u64 = 2
+    let cols: u64 = if two_cols { 2 } else { 1 }
+    let col_w = (sub(w, gap_x * (cols - 1))) / cols
+
+    // Reserve a footer note whenever cards cannot all fit on one screen.
+    let (_, all_last) = quota_place(cards.clone(), 0, total_h, compact, two_cols)
+    let reserve_note = all_last < cards.len() || d.quota_scroll > 0
+    let col_h = sub(total_h, if reserve_note { 1 } else { 0 })
+    let start = min(d.quota_scroll, cards.len() - 1)
+    let (places, last) = quota_place(cards.clone(), start, col_h, compact, two_cols)
+    let cards_bottom: u64 = 0
+    for p in places.clone() {
+        let bottom = p.y + p.h
+        if bottom > cards_bottom { cards_bottom = bottom }
+    }
+    for p in places {
+        let x = area.x + p.col * (col_w + gap_x)
+        let card_area = batatui.rect(x, top + p.y, col_w, p.h)
+        draw_quota_card(mut b, card_area, cards[p.idx].clone(), compact, now)
+    }
+    if reserve_note {
+        let note = "J/K scroll  ·  showing cards ${start + 1}–${last} of ${cards.len()}  ·  K to go up"
+        let _ = b.write(batatui.rect(area.x + 1, area.bottom() - 1, sub(w, 2), 1), clip(note, sub(w, 2)), batatui.fg(faint()))
+    } else if two_cols {
+        let rem = sub(sub(total_h, cards_bottom), 1)
+        if rem >= 6 {
+            let ph = min(rem, 8)
+            let uy = top + cards_bottom + 1
+            draw_upcoming(mut b, batatui.rect(area.x, uy, w, ph), snap.clone(), now)
+        }
+    }
+}

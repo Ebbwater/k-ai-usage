@@ -1,0 +1,146 @@
+namespace kaiusage
+
+// Shared drawing primitives. All coordinates are display cells.
+
+/// Rounded surface panel with a numbered accent chip in the top border and an
+/// optional right-aligned meta title. Returns the inner content rectangle.
+pub fn panel(mut b: batatui.Buffer, area: batatui.Rect, num: str, title: str, accent: batatui.Color, right: str, hot: bool) -> batatui.Rect {
+    if area.w < 4 || area.h < 3 { return batatui.Rect {} }
+    let right_text = if right.is_empty() { "" } else { clip(right, max(6, area.w / 2)) }
+    let used_right = if right_text.is_empty() { 0 } else { batatui.width(right_text) + 2 }
+    let title_room = sub(sub(area.w, 10 + used_right), batatui.width(num))
+    let left = batatui.rich([
+        batatui.span(" $num ", batatui.Style { fg: ink(), bg: accent, add: BOLD }),
+        batatui.plain(" "),
+        batatui.span(clip(title, max(4, title_room)), batatui.Style { fg: text(), add: BOLD }),
+        batatui.plain(" "),
+    ])
+    let titles: Vec<batatui.Line> = [left]
+    if !right_text.is_empty() {
+        let r = batatui.line(" $right_text ")
+        r.alignment = .Some(.Right)
+        r.style = batatui.Style { fg: muted() }
+        titles.push(r)
+    }
+    let block = batatui.Block {
+        titles: move titles
+        kind: .Rounded
+        style: batatui.Style { fg: text(), bg: surface() }
+        border_style: batatui.fg(if hot { line_hot() } else { line() })
+        padding: batatui.Padding { left: 1, right: 1 }
+    }
+    block.render(area, mut b)
+    block.inner(area)
+}
+
+/// Metric card with label, hero value, context line and an optional sparkline.
+pub fn kpi_card(mut b: batatui.Buffer, area: batatui.Rect, label: str, value: str, sub: str, glyph: str, accent: batatui.Color, spark: Vec<u64>) {
+    if area.w < 6 || area.h < 4 { return }
+    let left = batatui.rich([
+        batatui.span(" $glyph ", batatui.Style { fg: accent, bg: surface2(), add: BOLD }),
+        batatui.plain(" "),
+        batatui.span("$label ", batatui.Style { fg: muted(), add: BOLD }),
+    ])
+    let block = batatui.Block {
+        titles: [left]
+        kind: .Rounded
+        style: batatui.Style { fg: text(), bg: surface() }
+        border_style: batatui.fg(line())
+        padding: batatui.Padding { left: 1, right: 1 }
+    }
+    block.render(area, mut b)
+    let inner = block.inner(area)
+    if inner.h == 0 { return }
+    let _ = b.write(inner.row(0), clip(value, inner.w), batatui.Style { fg: accent, add: BOLD })
+    if inner.h >= 2 {
+        let _ = b.write(inner.row(1), clip(sub, inner.w), batatui.fg(muted()))
+    }
+    if inner.h >= 3 && !spark.is_empty() && inner.w >= 4 {
+        let peak: u64 = 0
+        let bars = batatui.Sparkline { style: batatui.Style { fg: accent, add: DIM }, absent_symbol: " " }
+        for v in spark { peak = max(peak, v); bars.data.push(batatui.SparklineBar { value: .Some(v) }) }
+        bars.maximum = .Some(peak)
+        let at: u64 = 2
+        bars.render(inner.row(at), mut b)
+    }
+}
+
+/// Text chip. Active chips invert against the accent; inactive ones sit quietly.
+pub fn chip(mut b: batatui.Buffer, x: u64, y: u64, label: str, active: bool, accent: batatui.Color) -> u64 {
+    let txt = " $label "
+    let w = batatui.width(txt)
+    if active {
+        let _ = b.write(batatui.rect(x, y, w, 1), txt, batatui.Style { fg: ink(), bg: accent, add: BOLD })
+    } else {
+        let _ = b.write(batatui.rect(x, y, w, 1), txt, batatui.fg(muted()))
+    }
+    w
+}
+
+pub fn badge(mut b: batatui.Buffer, x: u64, y: u64, label: str, fg_color: batatui.Color, bg_color: batatui.Color) -> u64 {
+    let txt = " $label "
+    let w = batatui.width(txt)
+    let _ = b.write(batatui.rect(x, y, w, 1), txt, batatui.Style { fg: fg_color, bg: bg_color, add: BOLD })
+    w
+}
+
+fn bar_symbol(rem: f64) -> str {
+    let n = (rem * 8.0 + 0.5).to_u64()
+    match n {
+        0 => "░", 1 => "░", 2 => "▎", 3 => "▍", 4 => "▌", 5 => "▋", 6 => "▊", 7 => "▉", _ => "█"
+    }
+}
+
+/// Horizontal meter with full blocks, a fractional leading edge and a quiet track.
+pub fn draw_bar(mut b: batatui.Buffer, x: u64, y: u64, w: u64, frac: f64, color: batatui.Color) {
+    if w == 0 { return }
+    let f = clamp01(frac)
+    let fill = f * w.to_f64()
+    let full = fill.to_u64()
+    let rem = fill - full.to_f64()
+    for i in 0..w {
+        if i < full {
+            b.set(x + i, y, "█", batatui.fg(color))
+        } else if i == full && rem >= 0.14 {
+            b.set(x + i, y, bar_symbol(rem), batatui.fg(color))
+        } else {
+            b.set(x + i, y, "░", batatui.fg(track()))
+        }
+    }
+}
+
+pub fn draw_dot(mut b: batatui.Buffer, x: u64, y: u64, color: batatui.Color) {
+    b.set(x, y, "●", batatui.fg(color))
+}
+
+/// Full-width attention rail. `tone` colors the marker and label, `bg_tone`
+/// is a deep tint of the same hue so the rail reads as a soft alert, not a wall.
+pub fn rail(mut b: batatui.Buffer, area: batatui.Rect, label: str, message: str, tone: batatui.Color, bg_tone: batatui.Color) {
+    if area.w < 8 { return }
+    let r = batatui.rect(area.x, area.y, area.w, 1)
+    b.paint(r, batatui.Style { fg: text(), bg: bg_tone })
+    let _ = b.write(batatui.rect(r.x, r.y, 2, 1), " ▌", batatui.fg(tone))
+    let _ = b.write(batatui.rect(r.x + 2, r.y, min(batatui.width(label) + 1, r.w - 2), 1), "$label ", batatui.Style { fg: tone, add: BOLD })
+    let x = r.x + 2 + batatui.width(label) + 1
+    if x < r.right() {
+        let _ = b.write(batatui.rect(x, r.y, r.right() - x - 1, 1), clip(message, r.w - (x - r.x) - 1), batatui.fg(text()))
+    }
+}
+
+/// Small key hint: `key` in an outlined chip, followed by its action.
+pub fn hint(mut b: batatui.Buffer, x: u64, y: u64, key: str, action: str) -> u64 {
+    let kw = batatui.width(key) + 2
+    let _ = b.write(batatui.rect(x, y, kw, 1), " $key ", batatui.Style { fg: text(), bg: surface2(), add: BOLD })
+    let _ = b.write(batatui.rect(x + kw + 1, y, batatui.width(action), 1), action, batatui.fg(muted()))
+    kw + 1 + batatui.width(action)
+}
+
+pub fn rule(mut b: batatui.Buffer, x: u64, y: u64, w: u64, color: batatui.Color) {
+    if w == 0 { return }
+    let _ = b.write(batatui.rect(x, y, w, 1), batatui.repeat("─", w), batatui.fg(color))
+}
+
+/// Thin vertical divider between side-by-side panels, drawn as a quiet dotted rule.
+pub fn divider(mut b: batatui.Buffer, x: u64, y: u64, h: u64) {
+    for i in 0..h { b.set(x, y + i, "│", batatui.fg(ghost())) }
+}

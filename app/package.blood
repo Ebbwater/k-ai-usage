@@ -1,0 +1,10 @@
+Package {
+    name: "kaiusage"
+    version: "1.0.1"
+    entry: "kaiusage.main"
+    src: "src"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "batatui", source: .Path { path: "../vendor/batatui" }, allow_ffi: true }
+    ]
+}

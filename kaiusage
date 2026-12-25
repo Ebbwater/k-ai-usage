@@ -1,0 +1,50 @@
+#!/bin/sh
+# KAIUSAGE launcher. Resolve symlinks, load the optional profile, keep runtime
+# files relative to the install root no matter where it is invoked from.
+set -eu
+
+SOURCE=$0
+while [ -h "$SOURCE" ]; do
+  DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+  TARGET=$(readlink "$SOURCE")
+  case $TARGET in
+    /*) SOURCE=$TARGET ;;
+    *) SOURCE=$DIR/$TARGET ;;
+  esac
+done
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+
+CONFIG=${KAIUSAGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/kaiusage/kaiusage.env}
+if [ -f "$CONFIG" ]; then
+  # kaiusage.env is a conservative KEY=VALUE profile written by install.sh.
+  # Only source a profile you trust — it is your own user config.
+  set -a
+  # shellcheck disable=SC1090
+  . "$CONFIG"
+  set +a
+fi
+
+ROOT=${KAIUSAGE_HOME:-$SCRIPT_ROOT}
+case $ROOT in
+  '~/'*) ROOT=$HOME/${ROOT#'~/'} ;;
+esac
+export KAIUSAGE_HOME=$ROOT
+
+if [ -z "${KAIUSAGE_HELPER:-}" ]; then
+  KAIUSAGE_HELPER=$ROOT/scripts/live_snapshot.py
+else
+  case $KAIUSAGE_HELPER in
+    /*|'~/'*) ;;
+    *) KAIUSAGE_HELPER=$ROOT/$KAIUSAGE_HELPER ;;
+  esac
+fi
+export KAIUSAGE_HELPER
+
+if [ ! -x "$ROOT/bin/kaiusage" ]; then
+  echo "kaiusage: binary not found or not executable: $ROOT/bin/kaiusage" >&2
+  echo "Run ./install.sh (or make build) from $ROOT" >&2
+  exit 127
+fi
+
+cd "$ROOT"
+exec "$ROOT/bin/kaiusage" "$@"

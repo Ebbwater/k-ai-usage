@@ -1,0 +1,234 @@
+namespace kaiusage
+
+// Persistent chrome: top bar (brand, tabs, period chips, live state), footer
+// with contextual key hints, and the help overlay.
+
+pub fn spinner(beat: u64) -> str {
+    let frames = ["◜", "◠", "◝", "◞", "◡", "◟"]
+    frames[beat % 6].clone()
+}
+
+pub fn draw_header(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    if area.w < 20 || area.h < 2 { return }
+    let y = area.y
+    let w = area.w
+    let x0 = area.x
+
+    let wide = w >= 104
+    let tiny = w < 76
+    let show_clock = w >= 148
+    // Right cluster: period chips, live badge, optional UTC clock.
+    let periods = ["TODAY", "7D", "30D", "ALL"]
+    let period_w: u64 = 0
+    if wide {
+        for p in periods { period_w += batatui.width(" $p ") }
+    } else {
+        period_w = batatui.width(" ${period_chip(d.period)} ")
+    }
+    let (badge_text, badge_tone) = if d.refreshing {
+        ("${spinner(d.heartbeat)} SYNC", amber())
+    } else if d.live && d.stream_ok {
+        ("● LIVE", accent())
+    } else if !d.stream_ok {
+        ("● OFFLINE", rose())
+    } else if tiny {
+        ("● SNAP", sky())
+    } else {
+        ("● SNAPSHOT", sky())
+    }
+    let badge_w = batatui.width(badge_text) + 2
+    let clock_text = if now > 0 { clock_utc(now) } else { "".clone() }
+    let clock_w = if show_clock { batatui.width(clock_text) + 2 } else { 0 }
+    let cluster_w = period_w + 1 + badge_w + if show_clock { 1 + clock_w } else { 0 }
+    let rx = sub(area.right() - 1, cluster_w)
+    if wide {
+        for p in 0..4 {
+            let label = period_chip(p)
+            let cw = batatui.width(" $label ")
+            let _ = ui_chip(mut b, rx, y, label, p == d.period, amber())
+            rx += cw
+        }
+    } else {
+        let label = period_chip(d.period)
+        let cw = ui_chip(mut b, rx, y, label, true, amber())
+        rx += cw
+    }
+    rx += 1
+    let _ = badge(mut b, rx, y, badge_text, badge_tone, surface2())
+    rx += badge_w + 1
+    if show_clock {
+        let _ = b.write(batatui.rect(rx, y, clock_w, 1), " $clock_text ", batatui.fg(muted()))
+    }
+
+    // Brand.
+    let mark = if wide { "◆" } else { "◆" }
+    let _ = b.write(batatui.rect(x0 + 1, y, 1, 1), mark, batatui.Style { fg: accent(), add: BOLD })
+    let brand_end = x0 + 1
+    if wide {
+        let name = " KAIUSAGE"
+        let _ = b.write(batatui.rect(x0 + 2, y, batatui.width(name), 1), name, batatui.Style { fg: text(), add: BOLD })
+        brand_end = x0 + 2 + batatui.width(name)
+        let host = "  /  ${d.source_host}"
+        let host_w = min(batatui.width(host), 24)
+        let _ = b.write(batatui.rect(brand_end, y, host_w, 1), clip(host, 24), batatui.fg(muted()))
+        brand_end += host_w
+        if w >= 140 {
+            let tag = "   AI usage intelligence"
+            let _ = b.write(batatui.rect(brand_end, y, batatui.width(tag), 1), tag, batatui.fg(faint()))
+            brand_end += batatui.width(tag)
+        }
+    } else {
+        let name = " KAI"
+        let _ = b.write(batatui.rect(x0 + 2, y, batatui.width(name), 1), name, batatui.Style { fg: text(), add: BOLD })
+        brand_end = x0 + 2 + batatui.width(name)
+    }
+
+    // Tabs.
+    let tx = if wide { x0 + 26 } else { x0 + 9 }
+    if tx + 34 < rx - 1 {
+        let labels_full = ["1 OVERVIEW", "2 MODELS", "3 QUOTAS", "4 AGENTS"]
+        let labels_short = ["OVERVIEW", "MODELS", "QUOTAS", "AGENTS"]
+        for t in 0..4 {
+            let label = if wide { labels_full[t] } else { labels_short[t] }
+            let cw = batatui.width(" $label ")
+            if tx + cw > rx { break }
+            let _ = ui_chip(mut b, tx, y, label, t == d.tab, accent())
+            tx += cw
+        }
+    }
+
+    ui_rule(mut b, x0, y + 1, w, line())
+}
+
+fn x_chip(x: u64, w: u64) -> u64 { x + w }
+
+// Local forwarding names keep chrome.blood terse without importing.
+fn ui_chip(mut b: batatui.Buffer, x: u64, y: u64, label: str, active: bool, accent_color: batatui.Color) -> u64 {
+    chip(mut b, x, y, label, active, accent_color)
+}
+
+fn ui_rule(mut b: batatui.Buffer, x: u64, y: u64, w: u64, color: batatui.Color) {
+    rule(mut b, x, y, w, color)
+}
+
+/// Footer with adaptive key hints. Returns nothing; paints just the last row.
+pub fn draw_footer(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    if area.w < 20 || area.h < 1 { return }
+    let y = area.bottom() - 1
+    let w = area.w
+    b.paint(batatui.rect(area.x, y, w, 1), batatui.fg(ink()))
+    let x = area.x + 1
+    let hints_all: Vec<(str, str)> = match d.tab {
+        0 => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("C", "metric"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        1 => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("S", "sort"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        2 => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("J/K", "scroll"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        _ => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+    }
+    let hints_mid: Vec<(str, str)> = match d.tab {
+        0 => [("1-4", "views"), ("P", "period"), ("C", "metric"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        1 => [("1-4", "views"), ("P", "period"), ("S", "sort"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        2 => [("1-4", "views"), ("P", "period"), ("J/K", "scroll"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        _ => [("1-4", "views"), ("P", "period"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+    }
+    let hints_min: Vec<(str, str)> = [("?", "help"), ("Q", "quit")]
+    let hints = if w >= 126 { hints_all } else if w >= 94 { hints_mid } else { hints_min }
+
+    // Reserve room for right-side state text when possible.
+    let source = " ${d.source_host}  ·  aiusage --json  ·  ${clock_utc(d.captured_epoch)}"
+    let status_text = if d.status.is_empty() { source } else { " ${d.status}" }
+    let right_avail: u64 = if w >= 132 { 48 } else { 0 }
+    let limit = area.right() - 1
+    if right_avail > 0 { limit = sub(limit, min(batatui.width(status_text) + 2, right_avail + 10)) }
+    for (key, action) in hints {
+        let hw = batatui.width(key) + 2 + 1 + batatui.width(action)
+        if x + hw > limit { break }
+        x += hint(mut b, x, y, key, action) + 2
+    }
+    if right_avail > 0 {
+        let tone = if d.status.is_empty() { faint() } else if d.status_kind == 2 { rose() } else if d.status_kind == 1 { accent() } else { muted() }
+        let txt = clip(status_text, right_avail + 8)
+        let tw = batatui.width(txt)
+        if tw + 1 < w {
+            let _ = b.write(batatui.rect(area.right() - 1 - tw, y, tw, 1), txt, batatui.fg(tone))
+        }
+    }
+}
+
+/// A compact, centered modal with shadow; used for help and fatal errors.
+pub fn modal(mut b: batatui.Buffer, area: batatui.Rect, w: u64, h: u64, num: str, title: str, accent_color: batatui.Color, right: str) -> batatui.Rect {
+    let pw = min(max(20, w), sub(area.w, 2))
+    let ph = min(max(6, h), sub(area.h, 2))
+    let px = area.x + sub(area.w, pw) / 2
+    let py = area.y + sub(area.h, ph) / 2
+    let popup = batatui.rect(px, py, pw, ph)
+    let sh = batatui.Shadow { dx: 2, dy: 1, style: batatui.Style { bg: rgb_dark() }, symbol: " " }
+    sh.render(popup, mut b)
+    b.clear(popup)
+    panel(mut b, popup, num, title, accent_color, right, true)
+}
+
+fn rgb_dark() -> batatui.Color { .Rgb(0x02, 0x04, 0x08) }
+
+fn help_lines(d: Dashboard) -> Vec<batatui.Line> {
+    let lines: Vec<batatui.Line> = []
+    let head_style = batatui.Style { fg: accent(), add: BOLD }
+    let key_style = batatui.Style { fg: text(), add: BOLD }
+    let body_style = batatui.Style { fg: muted() }
+    let dim_style = batatui.Style { fg: faint() }
+    lines.push(batatui.rich([batatui.span("NAVIGATION", head_style)]))
+    lines.push(batatui.rich([batatui.span("  1 2 3 4", key_style), batatui.span("         Jump to Overview · Models · Quotas · Agents", body_style)]))
+    lines.push(batatui.rich([batatui.span("  TAB / SHIFT-TAB", key_style), batatui.span(" Next / previous view", body_style)]))
+    lines.push(batatui.rich([batatui.span("  ← →", key_style), batatui.span("             Previous / next view", body_style)]))
+    lines.push(batatui.rich([batatui.span("  P", key_style), batatui.span("               Cycle period: Today → 7D → 30D → All", body_style)]))
+    lines.push(batatui.rich([batatui.span("  C", key_style), batatui.span("               Cycle chart metric (Overview): Calls → Tokens → Spend → Errors", body_style)]))
+    lines.push(batatui.rich([batatui.span("  S", key_style), batatui.span("               Cycle model sort (Models): Spend → Calls → Tokens → Errors", body_style)]))
+    lines.push(batatui.rich([batatui.span("  J K / ↑ ↓", key_style), batatui.span("       Move selection · G / g jumps to end / start", body_style)]))
+    lines.push(batatui.rich([batatui.span("  R", key_style), batatui.span("               Refresh live snapshot from k-server", body_style)]))
+    lines.push(batatui.rich([batatui.span("  ?", key_style), batatui.span("               Toggle this help", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Q / ESC", key_style), batatui.span("         Quit (Esc closes this dialog first)", body_style)]))
+    lines.push(batatui.line(""))
+    lines.push(batatui.rich([batatui.span("VIEWS", head_style)]))
+    lines.push(batatui.rich([batatui.span("  Overview", key_style), batatui.span("  Spend, tokens, calls, error rate and cache leverage at a glance, with", body_style)]))
+    lines.push(batatui.rich([batatui.span("            ", key_style), batatui.span("the busiest quota windows plus top-spend and agent leaders.", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Models", key_style), batatui.span("    Every model + account route ranked by spend, calls, tokens or errors;", body_style)]))
+    lines.push(batatui.rich([batatui.span("            ", key_style), batatui.span("the dossier breaks down the selected route.", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Quotas", key_style), batatui.span("    Subscription windows sorted worst-first with reset countdowns in UTC;", body_style)]))
+    lines.push(batatui.rich([batatui.span("            ", key_style), batatui.span("auth errors, empty plans and credit balances sit alongside.", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Agents", key_style), batatui.span("    Derived efficiency metrics, agent load and the account ledger.", body_style)]))
+    lines.push(batatui.line(""))
+    lines.push(batatui.rich([batatui.span("DATA", head_style)]))
+    lines.push(batatui.rich([batatui.span("  Source", key_style), batatui.span("    aiusage --json on k-server (magpie gateway, read-only)", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Snapshot", key_style), batatui.span("  bundled ${d.captured_at}; press R to refresh over SSH", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Cost", key_style), batatui.span("      Gateway-priced; unpriced calls are excluded from spend and counted", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Time", key_style), batatui.span("      All reset instants and clock stamps are UTC", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Palette", key_style), batatui.span("   mint = healthy · amber = watch · orange = high · rose = critical", dim_style)]))
+    lines.push(batatui.rich([batatui.span("  Build", key_style), batatui.span("     Batatui 0.1.0 + Blood 0.0.19 · k-ai-usage", dim_style)]))
+    lines
+}
+
+pub fn draw_help(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard) -> u64 {
+    let w = min(86, sub(area.w, 4))
+    let max_h = sub(area.h, 2)
+    let lines = help_lines(d)
+    let h = min(max_h, max(10, min(lines.len() + 2, 36)))
+    let inner_h = sub(h, 2)
+    let popup = modal(mut b, area, w, h, "?", "HELP & KEYMAP", accent(), "ESC closes")
+    if inner_h == 0 { return 0 }
+    let max_scroll = sub(lines.len(), inner_h)
+    let scroll = min(d.help_scroll, max_scroll)
+    for i in 0..min(inner_h, lines.len()) {
+        if scroll + i >= lines.len() { break }
+        lines[scroll + i].render(popup.row(i), mut b)
+    }
+    if max_scroll > 0 {
+        let info = " ${scroll + 1}-${min(lines.len(), scroll + inner_h)} of ${lines.len()}  ·  J/K scroll "
+        let _ = b.write(batatui.rect(sub(popup.right(), min(batatui.width(info), popup.w)), sub(popup.bottom(), 1), min(batatui.width(info), popup.w), 1), info, batatui.Style { fg: muted(), bg: surface() })
+    }
+    max_scroll
+}
+
+/// Paint the full screen background once so panels and rails sit on ink.
+pub fn clear_screen(mut b: batatui.Buffer) {
+    b.clear(b.area)
+    b.paint(b.area, base_style())
+}

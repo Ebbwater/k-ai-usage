@@ -1,0 +1,484 @@
+namespace kaiusage
+
+const CLI_HELP: str = """
+KAIUSAGE — AI usage intelligence, built with Batatui + Blood
+
+USAGE
+  ./kaiusage [options]                 interactive full-screen dashboard
+  ./kaiusage --plain [options]         render one frame as plain text (no ANSI)
+  ./kaiusage --cells [options]         render one frame as TSV cells (symbol/fg/bg/add)
+
+OPTIONS
+  --period today|7d|30d|all            opening period (default: 30d)
+  --tab overview|models|quotas|agents  opening view (default: overview)
+  --metric calls|tokens|cost|errors    opening pulse metric (default: calls)
+  --sort cost|calls|tokens|errors      model table sort (default: cost)
+  --select N                           preselect row N in Models / Agents
+  --keys a,b,c                         scripted keys for headless frames
+                                       (tab, backtab, up, down, left, right, enter, esc, space, or a character)
+  --width W  --height H                headless frame size (default: 160 x 44)
+  --offline                            interactive: use only the bundled snapshot
+  --doctor [--doctor-json]             validate the connection profile and fetch once
+  -h, --help                           show this help
+
+KEYS
+  1-4 views · TAB / SHIFT-TAB cycle · ← → cycle views · P period · C chart metric
+  S model sort · J/K or ↑/↓ select · G/g end/start · R refresh live · ? help · Q quit
+
+EXAMPLES
+  ./kaiusage
+  ./kaiusage --period 7d --tab models --sort calls
+  ./kaiusage --plain --width 160 --height 44 --tab quotas --keys p
+  ./kaiusage --plain --width 100 --height 30 --tab overview
+
+LIVE DATA
+  Bundled snapshot: data/{today,week,month,all}.json (aiusage --json).
+  Interactive launch starts the live helper (--serve), which fetches all four periods
+  according to your profile; R requests a fresh capture. --offline disables the helper.
+
+CONNECTION PROFILES
+  Profile file: $$KAIUSAGE_CONFIG or ~/.config/kaiusage/kaiusage.env
+  Modes (KAIUSAGE_MODE): ssh (default) | local | fixture | offline
+  Key settings: KAIUSAGE_SSH_TARGET, KAIUSAGE_SOURCE_LABEL, KAIUSAGE_REMOTE_BIN,
+  KAIUSAGE_REMOTE_COMMAND, KAIUSAGE_LOCAL_BIN, KAIUSAGE_SSH_KEY, KAIUSAGE_SSH_PORT.
+  Run ./kaiusage doctor to validate the profile, or see docs/CONNECTING.md.
+"""
+
+struct Cli {
+    plain: bool = false
+    cells: bool = false
+    offline: bool = false
+    doctor: bool = false
+    doctor_json: bool = false
+    show_help: bool = false
+    width: u64 = 160
+    height: u64 = 44
+    got_w: bool = false
+    got_h: bool = false
+    period: u64 = 2
+    tab: u64 = 0
+    metric: u64 = 0
+    sort: u64 = 0
+    select: u64 = 0
+    keys: str = ""
+    error: str = ""
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+fn take_arg(args: Vec<str>, i: u64) -> (Option<str>, u64) {
+    if i + 1 < args.len() { (.Some(args[i + 1].clone()), i + 2) } else { (.None, i + 1) }
+}
+
+fn bad_value(cli: Cli, flag: str, value: Option<str>) -> str {
+    match value {
+        .Some(v) => "invalid value for $flag: $v".clone()
+        .None => "missing value for $flag".clone()
+    }
+}
+
+fn parse_args(args: Vec<str>) -> Cli {
+    let cli = Cli {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--plain" { cli.plain = true; i += 1 }
+        else if a == "--cells" { cli.cells = true; i += 1 }
+        else if a == "--doctor" || a == "doctor" { cli.doctor = true; i += 1 }
+        else if a == "--doctor-json" { cli.doctor = true; cli.doctor_json = true; i += 1 }
+        else if a == "--offline" || a == "--no-live" || a == "--snapshot" { cli.offline = true; i += 1 }
+        else if a == "-h" || a == "--help" { cli.show_help = true; i += 1 }
+        else if a == "--period" || a == "-p" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => match period_index(v.clone()) {
+                    .Some(p) => cli.period = p
+                    .None => cli.error = bad_value(cli.clone(), "--period".clone(), .Some(v))
+                }
+                .None => cli.error = bad_value(cli.clone(), "--period".clone(), .None)
+            }
+        } else if a == "--tab" || a == "-t" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => match tab_index(v.clone()) {
+                    .Some(t) => cli.tab = t
+                    .None => cli.error = bad_value(cli.clone(), "--tab".clone(), .Some(v))
+                }
+                .None => cli.error = bad_value(cli.clone(), "--tab".clone(), .None)
+            }
+        } else if a == "--metric" || a == "-m" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => match metric_index(v.clone()) {
+                    .Some(m) => cli.metric = m
+                    .None => cli.error = bad_value(cli.clone(), "--metric".clone(), .Some(v))
+                }
+                .None => cli.error = bad_value(cli.clone(), "--metric".clone(), .None)
+            }
+        } else if a == "--sort" || a == "-s" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => match sort_index(v.clone()) {
+                    .Some(s) => cli.sort = s
+                    .None => cli.error = bad_value(cli.clone(), "--sort".clone(), .Some(v))
+                }
+                .None => cli.error = bad_value(cli.clone(), "--sort".clone(), .None)
+            }
+        } else if a == "--keys" || a == "-k" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => cli.keys = v
+                .None => cli.error = "missing value for --keys".clone()
+            }
+        } else if a == "--select" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => cli.select = std.num.parse_u64(v.trim()) ?? 0
+                .None => cli.error = "missing value for --select".clone()
+            }
+        } else if a == "--width" || a == "-w" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => { cli.width = std.num.parse_u64(v.trim()) ?? 160; cli.got_w = true }
+                .None => cli.error = "missing value for --width".clone()
+            }
+        } else if a == "--height" || a == "-H" {
+            let (val, next) = take_arg(args.clone(), i)
+            i = next
+            match val {
+                .Some(v) => { cli.height = std.num.parse_u64(v.trim()) ?? 44; cli.got_h = true }
+                .None => cli.error = "missing value for --height".clone()
+            }
+        } else if all_digits(a.clone()) {
+            if !cli.got_w { cli.width = std.num.parse_u64(a.clone()) ?? 160; cli.got_w = true }
+            else if !cli.got_h { cli.height = std.num.parse_u64(a.clone()) ?? 44; cli.got_h = true }
+            else { cli.error = "unexpected positional value: $a".clone() }
+            i += 1
+        } else {
+            cli.error = "unknown option: $a".clone()
+            i += 1
+        }
+    }
+    cli
+}
+
+fn scripted_keys(keys: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if keys.is_empty() { return out }
+    for raw in keys.split(",") {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        match t {
+            "tab" => out.push("\t")
+            "backtab" | "shift-tab" => out.push("\x1b[Z")
+            "up" => out.push("\x1b[A")
+            "down" => out.push("\x1b[B")
+            "left" => out.push("\x1b[D")
+            "right" => out.push("\x1b[C")
+            "enter" => out.push("\r")
+            "esc" => out.push("\x1b")
+            "space" => out.push(" ")
+            _ => out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = try { std.os.env(name)? } catch { NotFound { .. } => "".clone() }
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+fn helper_path() -> str needs { std.sys.Env } {
+    let explicit = env_or("KAIUSAGE_HELPER".clone(), "".clone())
+    if !explicit.is_empty() { return explicit }
+    let home = env_or("KAIUSAGE_HOME".clone(), "".clone())
+    if !home.is_empty() { return "$home/scripts/live_snapshot.py" }
+    "scripts/live_snapshot.py".clone()
+}
+
+fn fresh_dashboard(cli: Cli) -> Dashboard needs { std.sys.Env } {
+    let d = Dashboard.bundled()
+    let label = env_or("KAIUSAGE_SOURCE_LABEL".clone(), "".clone())
+    if !label.is_empty() { d.source_host = label }
+    d.select_period(cli.period)
+    d.tab = cli.tab
+    d.metric = cli.metric
+    d.sort = cli.sort
+    d.model_sel = cli.select
+    d.agent_sel = cli.select
+    d
+}
+
+fn run_headless(cli: Cli) -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let w = min(320, max(40, cli.width))
+    let h = min(140, max(16, cli.height))
+    let d = fresh_dashboard(cli.clone())
+    for key in scripted_keys(cli.keys.clone()) {
+        if key == "r" || key == "R" {
+            if d.overlay == 0 { d.set_status("Refresh needs the interactive session", 0) }
+            continue
+        }
+        let _ = d.handle_key(key)
+    }
+    let now = now_epoch(std.sys.Clock.wall())
+    let sink = batatui.TestBackend.new(w, h)
+    let t = batatui.Terminal {}
+    let area = sink.screen.area
+    t.draw(mut sink, area) { mut f =>
+        draw_dashboard(mut f.buffer, area, d.clone(), now)
+    }
+    if cli.cells {
+        std.sys.Stdio.write_out(sink.screen.dump())?
+    } else {
+        std.sys.Stdio.write_out(sink.screen.plain())?
+    }
+}
+
+// ------------------------------------------------------------ live session --
+
+priv struct LiveApp {
+    dash: Dashboard
+    child: std.sys.IoChild
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    streaming: bool = true
+}
+
+const FRAME_BEGIN: str = "@@KAI_BEGIN@@\n"
+const FRAME_END: str = "@@KAI_END@@\n"
+
+fn consume_frames(mut g: LiveApp) -> bool {
+    let changed = false
+    if g.bytes.is_empty() { return false }
+    let input = g.bytes.to_str() ?? ""
+    let pos: u64 = 0
+    loop {
+        if pos >= input.len() { break }
+        let rest_all = input[pos..input.len()].clone()
+        if !rest_all.contains(FRAME_BEGIN) { break }
+        let b_at = pos + (rest_all.find(FRAME_BEGIN) ?? 0)
+        let body_start = b_at + FRAME_BEGIN.len()
+        if body_start >= input.len() { break }
+        let rest = input[body_start..input.len()].clone()
+        if !rest.contains(FRAME_END) { break }
+        let e_rel = rest.find(FRAME_END) ?? 0
+        let body = rest[0..e_rel].clone()
+        pos = body_start + e_rel + FRAME_END.len()
+        match decode_live(body.clone()) {
+            .Some(payload) => {
+                g.dash.apply_live(payload)
+                changed = true
+            }
+            .None => {
+                let msg = try {
+                    let bad = std.json.decode<FrameError>(body.clone())?
+                    if bad.error.is_empty() { "Live helper returned an unexpected payload".clone() }
+                    else { "Refresh failed: ${clip(bad.error, 84)}" }
+                } catch {
+                    std.json.Bad { .. } => "Live helper returned malformed JSON".clone()
+                }
+                g.dash.mark_error(msg)
+                changed = true
+            }
+        }
+    }
+    if pos > 0 {
+        let tail = input[pos..input.len()].clone()
+        g.bytes.clear()
+        g.bytes.push_str(tail)
+    }
+    changed
+}
+
+impl batatui.Application for LiveApp {
+    fn tick_interval(g: Self, fallback: i32) -> i32 {
+        if g.dash.refreshing || !g.dash.live { 60 } else if fallback < 250 { 250 } else { fallback }
+    }
+    fn view(mut g: Self, mut frame: batatui.Frame, now: std.time.Timestamp) {
+        let epoch = now_epoch(now)
+        draw_dashboard(mut frame.buffer, frame.buffer.area, g.dash, epoch)
+    }
+    fn on_event(mut g: Self, event: batatui.Event, area: batatui.Rect) -> batatui.Action {
+        let _ = area
+        if event is .Tick {
+            if !g.streaming { return if g.dash.refreshing { .Redraw } else { .Continue } }
+            let size = g.child.read_stdout_within(mut g.bytes, 0) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    if g.dash.refreshing { g.dash.heartbeat += 1; return .Redraw }
+                    return .Continue
+                }
+                std.sys.IoError { .. } => {
+                    g.streaming = false
+                    g.dash.stream_ok = false
+                    g.dash.refreshing = false
+                    g.dash.mark_error("Lost the live helper pipe · last snapshot retained")
+                    return .Redraw
+                }
+            }
+            let changed = consume_frames(mut g)
+            if size == 0 && g.streaming {
+                g.streaming = false
+                if g.dash.refreshing {
+                    g.dash.stream_ok = false
+                    g.dash.mark_error("Live helper closed before replying · bundled snapshot retained")
+                } else if g.dash.live {
+                    g.dash.stream_ok = false
+                    g.dash.set_status("Live helper stopped · showing the last refreshed snapshot", 2)
+                }
+            }
+            if g.dash.refreshing { g.dash.heartbeat += 1; return .Redraw }
+            if changed { return .Redraw }
+            return .Continue
+        }
+        let .Key(key) = event else { return .Continue }
+        if key == "r" && g.dash.overlay == 0 {
+            if g.dash.refreshing { return .Redraw }
+            if !g.streaming {
+                g.dash.set_status("Live helper is not running · restart to refresh", 2)
+                return .Redraw
+            }
+            let request = std.bytes.of_str("refresh\n")
+            g.child.write_all(request) catch {
+                std.sys.IoError { .. } => {
+                    g.dash.stream_ok = false
+                    g.dash.set_status("Could not send the refresh request to the helper", 2)
+                    return .Redraw
+                }
+            }
+            g.dash.refreshing = true
+            g.dash.heartbeat += 1
+            g.dash.set_status("Refreshing snapshot from ${g.dash.source_host}…", 0)
+            return .Redraw
+        }
+        g.dash.handle_key(key)
+    }
+}
+
+fn spawn_session() -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    cmd.args = [helper_path(), "--serve"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+fn run_live_app(move dash: Dashboard, move child: std.sys.IoChild) needs { std.sys.Tty, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    dash.refreshing = true
+    dash.live = false
+    dash.stream_ok = true
+    dash.set_status("Syncing with ${dash.source_host}…", 0)
+    let app = LiveApp { dash: move dash, child: move child }
+    defer { std.sys.IoChild.abort(move app.child) }
+    batatui.run_app(mut app, batatui.Options { tick_ms: 80 })?
+}
+
+priv struct OfflineApp { dash: Dashboard }
+
+impl batatui.Application for OfflineApp {
+    fn tick_interval(g: Self, fallback: i32) -> i32 { let _ = g; fallback }
+    fn view(mut g: Self, mut frame: batatui.Frame, now: std.time.Timestamp) {
+        let epoch = now_epoch(now)
+        draw_dashboard(mut frame.buffer, frame.buffer.area, g.dash, epoch)
+    }
+    fn on_event(mut g: Self, event: batatui.Event, area: batatui.Rect) -> batatui.Action {
+        let _ = area
+        let .Key(key) = event else { return .Continue }
+        if key == "r" && g.dash.overlay == 0 {
+            g.dash.set_status("Offline mode · restart without --offline to refresh", 2)
+            return .Redraw
+        }
+        g.dash.handle_key(key)
+    }
+}
+
+fn run_offline_app(move dash: Dashboard) needs { std.sys.Tty, std.sys.Stdio, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let app = OfflineApp { dash: move dash }
+    batatui.run_app(mut app, batatui.Options { tick_ms: 250 })?
+}
+
+fn run_interactive(cli: Cli) -> () needs { std.sys.Tty, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let dash = fresh_dashboard(cli.clone())
+    let profile_mode = env_or("KAIUSAGE_MODE".clone(), "".clone())
+    if cli.offline || profile_mode == "offline" {
+        dash.set_status("Offline mode · bundled snapshot", 0)
+        run_offline_app(move dash)?
+        return
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        let child = spawn_session()?
+        .Some(child)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match spawned {
+        .Some(child) => run_live_app(move dash, move child)?
+        .None => {
+            dash.set_status("Live helper could not start · bundled snapshot retained", 2)
+            run_offline_app(move dash)?
+        }
+    }
+}
+
+fn run_doctor(cli: Cli) -> () needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let cmd = std.sys.command("python3")
+    cmd.args = [helper_path(), "--doctor"]
+    if cli.doctor_json { cmd.args.push("--doctor-json") }
+    let outcome = try {
+        let output = std.sys.Process.run(cmd)?
+        std.sys.Stdio.write_out(output.stdout) ?? ()
+        if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+        0u8
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stdout.is_empty() { std.sys.Stdio.write_out(output.stdout) ?? () }
+            if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+            1u8
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("kaiusage doctor: could not start the live helper at ${helper_path()}")
+            std.sys.Stdio.eprintln("Set KAIUSAGE_HELPER to scripts/live_snapshot.py inside your install tree.")
+            1u8
+        }
+    }
+    if outcome != 0 { std.os.exit(outcome) }
+}
+
+fn run(args: Vec<str>) -> () needs { std.sys.Tty, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cli = parse_args(args)
+    if !cli.error.is_empty() {
+        std.sys.Stdio.write_out("kaiusage: ${cli.error}\nRun ./kaiusage --help for usage.\n")?
+        std.os.exit(2)
+    }
+    if cli.show_help {
+        std.sys.Stdio.write_out(CLI_HELP)?
+        return
+    }
+    if cli.doctor {
+        run_doctor(cli)
+        return
+    }
+    if cli.plain || cli.cells {
+        run_headless(cli)?
+    } else {
+        run_interactive(cli)?
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        run(args) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("kaiusage: terminal I/O failed") }
+    }
+}

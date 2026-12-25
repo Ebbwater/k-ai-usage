@@ -1,0 +1,304 @@
+namespace kaiusage
+
+// Formatting and time math. Everything is allocation-light and total: no
+// function here traps on malformed input or empty vectors.
+
+pub fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn pad_zeros(n: u64, digits: u64) -> str {
+    let s = "${n}"
+    let need = if digits > s.len() { digits - s.len() } else { 0 }
+    "${batatui.repeat("0", need)}$s"
+}
+
+pub fn pad_left(s: str, w: u64) -> str {
+    let sw = batatui.width(s)
+    if sw >= w { s.clone() } else { "${batatui.repeat(" ", w - sw)}$s" }
+}
+
+pub fn pad_right(s: str, w: u64) -> str {
+    let sw = batatui.width(s)
+    if sw >= w { s.clone() } else { "$s${batatui.repeat(" ", w - sw)}" }
+}
+
+/// Clip to a display width, reserving one column for an ellipsis when cut.
+pub fn clip(s: str, maxw: u64) -> str {
+    if maxw == 0 { return "" }
+    if batatui.width(s) <= maxw { return s.clone() }
+    let budget = maxw - 1
+    let out = ""
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let end = std.text.next_grapheme(s, i)
+        let w = batatui.width(s[i..end])
+        if used + w > budget { break }
+        out.push(s[i..end])
+        used += w
+        i = end
+    }
+    if !out.ends_with("…") { out.push("…") }
+    out
+}
+
+pub fn clip_left(s: str, maxw: u64) -> str {
+    if maxw == 0 { return "" }
+    if batatui.width(s) <= maxw { return s.clone() }
+    let budget = maxw - 1
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        starts.push(i)
+        i = std.text.next_grapheme(s, i)
+    }
+    // Walk from the end, keeping the longest suffix that fits the budget.
+    let used: u64 = 0
+    let from = s.len()
+    let k = starts.len()
+    while k > 0 {
+        let idx = k - 1
+        let start = starts[idx]
+        let end = if idx + 1 < starts.len() { starts[idx + 1] } else { s.len() }
+        let w = batatui.width(s[start..end])
+        if used + w > budget { break }
+        used += w
+        from = start
+        k -= 1
+    }
+    "…${s[from..s.len()].clone()}"
+}
+
+/// Format with a fixed number of decimals without relying on float formatting.
+pub fn fixed(v: f64, digits: u64, scale: u64) -> str {
+    let n = if v < 0.0 { 0.0 } else { v }
+    let scaled = (n * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if digits == 0 { return "${whole}" }
+    "${whole}.${pad_zeros(frac, digits)}"
+}
+
+pub fn human(n: u64) -> str {
+    if n >= 1_000_000_000 {
+        return "${fixed(n.to_f64() / 1_000_000_000.0, 2, 100)}B"
+    }
+    if n >= 1_000_000 {
+        return "${fixed(n.to_f64() / 1_000_000.0, 2, 100)}M"
+    }
+    if n >= 1_000 {
+        return "${fixed(n.to_f64() / 1_000.0, 1, 10)}K"
+    }
+    "${n}"
+}
+
+pub fn commas(n: u64) -> str {
+    let digits = "${n}"
+    if digits.len() <= 3 { return digits }
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i+1])
+    }
+    out
+}
+
+pub fn count(n: u64) -> str { commas(n) }
+
+fn money_parts(v: f64) -> (u64, u64) {
+    let n = if v < 0.0 { 0.0 } else { v }
+    let scaled = (n * 100.0 + 0.5).to_u64()
+    (scaled / 100, scaled % 100)
+}
+
+pub fn money(v: f64) -> str {
+    if v <= 0.0 { return "$$0.00" }
+    if v < 0.01 {
+        let scaled = (v * 10000.0 + 0.5).to_u64()
+        let out = "$$"
+        out.push("${scaled / 10000}")
+        out.push(".")
+        out.push(pad_zeros(scaled % 10000, 4))
+        return out
+    }
+    let (whole, frac) = money_parts(v)
+    let out = "$$${commas(whole)}"
+    out.push(".")
+    out.push(pad_zeros(frac, 2))
+    out
+}
+
+/// Money for a unit price: keeps four decimals below ten cents so cheap routes
+/// do not all collapse to $0.00.
+pub fn unit_money(v: f64) -> str {
+    if v <= 0.0 { return "$$0.0000" }
+    if v < 0.1 {
+        let out = "$$0."
+        out.push(pad_zeros((v * 10000.0 + 0.5).to_u64(), 4))
+        return out
+    }
+    money(v)
+}
+
+pub fn money_compact(v: f64) -> str {
+    if v >= 1000.0 { return "$$${fixed(v / 1000.0, 1, 10)}K" }
+    money(v)
+}
+
+pub fn pct0(used: f64) -> str {
+    let n = if used < 0.0 { 0.0 } else { used }
+    let r = (n + 0.5).to_u64()
+    "${r}%"
+}
+
+pub fn pct1(used: f64) -> str {
+    "${fixed(used, 1, 10)}%"
+}
+
+pub fn pct2(used: f64) -> str {
+    "${fixed(used, 2, 100)}%"
+}
+
+pub fn divide(a: f64, b: f64) -> f64 {
+    if b <= 0.0 { 0.0 } else { a / b }
+}
+
+pub fn ratio_u(a: u64, b: u64) -> f64 {
+    if b == 0 { 0.0 } else { a.to_f64() / b.to_f64() }
+}
+
+pub fn per_million(cost: f64, tokens: u64) -> f64 {
+    if tokens == 0 { 0.0 } else { cost * 1_000_000.0 / tokens.to_f64() }
+}
+
+pub fn pct_of(part: u64, whole: u64) -> f64 {
+    clamp01(ratio_u(part, whole)) * 100.0
+}
+
+// --------------------------------------------------------------------- time --
+
+/// Parse the leading YYYY-MM-DD from an RFC 3339 string.
+pub fn epoch_day(s: str) -> Option<(i32, u8, u8)> {
+    if s.len() < 10 { return .None }
+    let y = std.num.parse_u64(s[0..4]) ?? 0
+    let m = std.num.parse_u64(s[5..7]) ?? 0
+    let d = std.num.parse_u64(s[8..10]) ?? 0
+    if y < 1970 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    .Some((y.to_i32(), m.to_u8(), d.to_u8()))
+}
+
+/// Epoch seconds from an RFC 3339 timestamp, including any numeric offset.
+pub fn parse_epoch(s: str) -> Option<i64> {
+    if s.len() < 20 { return .None }
+    let (year, month, day) = epoch_day(s) ?? return .None
+    let hh = std.num.parse_u64(s[11..13]) ?? 99
+    let mm = std.num.parse_u64(s[14..16]) ?? 99
+    let ss = std.num.parse_u64(s[17..19]) ?? 99
+    if hh > 23 || mm > 59 || ss > 60 { return .None }
+    let date = try { std.time.date(year, std.time.Month(month), std.time.Day(day))? } catch { std.Malformed { .. } => { return .None } }
+    let base = std.time.days_from_civil(date) * 86400 + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64()
+    // Offset begins after seconds and optional fraction.
+    let at: u64 = 19
+    while at < s.len() && s.byte(at) != 90 && s.byte(at) != 43 && s.byte(at) != 45 { at += 1 }
+    if at >= s.len() { return .None }
+    let marker = s.byte(at)
+    if marker == 90 { return .Some(base) }
+    if at + 6 > s.len() { return .None }
+    let oh = std.num.parse_u64(s[at+1..at+3]) ?? 0
+    let om = std.num.parse_u64(s[at+4..at+6]) ?? 0
+    let off = oh.to_i64() * 3600 + om.to_i64() * 60
+    if marker == 43 { .Some(base - off) } else { .Some(base + off) }
+}
+
+pub fn now_epoch(now: std.time.Timestamp) -> i64 {
+    let stamp = std.time.format_rfc3339(now)
+    parse_epoch(stamp) ?? 0
+}
+
+pub fn countdown(reset: Option<str>, now: i64) -> str {
+    let .Some(raw) = reset else { return "—" }
+    let when = parse_epoch(raw) ?? return "—"
+    if now <= 0 { return "—" }
+    let left = when - now
+    if left <= 0 { return "now" }
+    let mins = left / 60
+    if mins < 60 { return "${mins}m" }
+    let hours = mins / 60
+    if hours < 24 { return "${hours}h ${mins % 60}m" }
+    let days = hours / 24
+    "${days}d ${hours % 24}h"
+}
+
+/// "Sat 26 Dec · 13:52 UTC" for a reset timestamp already parsed to epoch seconds.
+pub fn reset_stamp(epoch: i64) -> str {
+    let days = epoch / 86400
+    let secs = epoch % 86400
+    let date = std.time.civil_from_days(days)
+    let wd = std.time.weekday_short(std.time.weekday(date))
+    let mon = std.time.month_short(date.month)
+    "${wd} ${date.day.to_u64()} ${mon} · ${pad_zeros((secs / 3600).to_u64(), 2)}:${pad_zeros(((secs % 3600) / 60).to_u64(), 2)} UTC"
+}
+
+pub fn reset_stamp_opt(reset: Option<str>) -> str {
+    let .Some(raw) = reset else { return "no reset reported" }
+    let when = parse_epoch(raw) ?? return "no reset reported"
+    reset_stamp(when)
+}
+
+pub fn age_label(seconds: i64) -> str {
+    if seconds <= 45 { return "just now" }
+    let mins = seconds / 60
+    if mins < 60 { return "${mins}m ago" }
+    let hours = mins / 60
+    if hours < 24 { return "${hours}h ago" }
+    "${hours / 24}d ago"
+}
+
+pub fn clock_utc(now: i64) -> str {
+    if now <= 0 { return "—" }
+    let days = now / 86400
+    let secs = now % 86400
+    let date = std.time.civil_from_days(days)
+    let mon = std.time.month_short(date.month)
+    "${mon} ${date.day.to_u64()} · ${pad_zeros((secs / 3600).to_u64(), 2)}:${pad_zeros(((secs % 3600) / 60).to_u64(), 2)} UTC"
+}
+
+pub fn fmt_since(since: str) -> str {
+    let (year, month, day) = epoch_day(since) ?? return ""
+    let mon = std.time.month_short(std.time.Month(month))
+    "$mon $day"
+}
+
+pub fn period_label(p: u64) -> str {
+    match p { 0 => "TODAY", 1 => "7 DAYS", 2 => "30 DAYS", _ => "ALL TIME" }
+}
+
+pub fn period_chip(p: u64) -> str {
+    match p { 0 => "TODAY", 1 => "7D", 2 => "30D", _ => "ALL" }
+}
+
+pub fn bucket_label(bucket: str) -> str {
+    match bucket {
+        "hour" => "hour"
+        "day" => "day"
+        "week" => "week"
+        _ => bucket.clone()
+    }
+}
+
+pub fn metric_label(m: u64) -> str {
+    match m { 0 => "CALLS", 1 => "TOKENS", 2 => "SPEND", _ => "ERRORS" }
+}
+
+pub fn metric_unit(m: u64) -> str {
+    match m { 0 => "calls", 1 => "tokens", 2 => "USD", _ => "errors" }
+}
+
+pub fn sort_label(s: u64) -> str {
+    match s { 0 => "SPEND", 1 => "CALLS", 2 => "TOKENS", _ => "ERRORS" }
+}

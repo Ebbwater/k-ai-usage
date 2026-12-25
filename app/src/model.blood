@@ -1,0 +1,583 @@
+namespace kaiusage
+
+// Application state and the derived views that every screen shares.
+
+pub const TABS: u64 = 4
+
+pub struct Dashboard {
+    pub periods: PeriodBundle = PeriodBundle {}
+    pub period: u64 = 2
+    pub tab: u64 = 0
+    pub metric: u64 = 0
+    pub sort: u64 = 0
+    pub model_sel: u64 = 0
+    pub agent_sel: u64 = 0
+    pub quota_scroll: u64 = 0
+    pub overlay: u64 = 0
+    pub help_scroll: u64 = 0
+    pub refreshing: bool = false
+    pub live: bool = false
+    pub stream_ok: bool = true
+    pub status: str = ""
+    pub status_kind: u64 = 0
+    pub captured_at: str = ""
+    pub captured_epoch: i64 = 0
+    pub source_host: str = "k-server"
+    pub heartbeat: u64 = 0
+}
+
+pub fn Dashboard.bundled() -> Dashboard {
+    let bundle = PeriodBundle {
+        today: decode_snapshot(SNAPSHOT_TODAY)
+        week: decode_snapshot(SNAPSHOT_WEEK)
+        month: decode_snapshot(SNAPSHOT_MONTH)
+        all: decode_snapshot(SNAPSHOT_ALL)
+    }
+    Dashboard {
+        periods: move bundle
+        captured_at: SNAPSHOT_CAPTURED_AT.clone()
+        captured_epoch: parse_epoch(SNAPSHOT_CAPTURED_AT) ?? 0
+        source_host: SNAPSHOT_HOST.clone()
+    }
+}
+
+pub fn bundle_snapshot(bundle: PeriodBundle, period: u64) -> Snapshot {
+    match period {
+        0 => bundle.today.clone()
+        1 => bundle.week.clone()
+        2 => bundle.month.clone()
+        _ => bundle.all.clone()
+    }
+}
+
+pub fn Dashboard.snapshot(d: Dashboard) -> Snapshot {
+    bundle_snapshot(d.periods, d.period)
+}
+
+pub fn period_index(name: str) -> Option<u64> {
+    match name {
+        "today" => .Some(0)
+        "7d" | "week" => .Some(1)
+        "30d" | "month" => .Some(2)
+        "all" => .Some(3)
+        _ => .None
+    }
+}
+
+pub fn tab_index(name: str) -> Option<u64> {
+    match name {
+        "overview" => .Some(0)
+        "models" => .Some(1)
+        "quotas" => .Some(2)
+        "agents" => .Some(3)
+        _ => .None
+    }
+}
+
+pub fn metric_index(name: str) -> Option<u64> {
+    match name {
+        "calls" => .Some(0)
+        "tokens" => .Some(1)
+        "cost" | "spend" => .Some(2)
+        "errors" => .Some(3)
+        _ => .None
+    }
+}
+
+pub fn sort_index(name: str) -> Option<u64> {
+    match name {
+        "cost" | "spend" => .Some(0)
+        "calls" => .Some(1)
+        "tokens" => .Some(2)
+        "errors" => .Some(3)
+        _ => .None
+    }
+}
+
+pub fn Dashboard.select_period(mut d: Dashboard, period: u64) {
+    d.period = period % TABS
+    d.model_sel = 0
+    d.agent_sel = 0
+    d.quota_scroll = 0
+}
+
+/// Merge a verified live payload over the bundled snapshots.
+pub fn Dashboard.apply_live(mut d: Dashboard, payload: LivePayload) {
+    d.periods = payload.periods.clone()
+    d.source_host = if payload.source_host.is_empty() { "k-server".clone() } else { payload.source_host.clone() }
+    d.captured_at = payload.captured_at.clone()
+    d.captured_epoch = parse_epoch(payload.captured_at) ?? 0
+    d.live = true
+    d.refreshing = false
+    d.model_sel = 0
+    d.agent_sel = 0
+    d.quota_scroll = 0
+    d.set_status("Live snapshot loaded", 1)
+}
+
+pub fn Dashboard.mark_error(mut d: Dashboard, message: str) {
+    d.refreshing = false
+    d.set_status(clip(message, 96), 2)
+}
+
+pub fn Dashboard.set_status(mut d: Dashboard, message: str, kind: u64) {
+    d.status = message.clone()
+    d.status_kind = kind
+    d.heartbeat += 1
+}
+
+fn move_sel(sel: u64, key: str, count: u64) -> (bool, u64) {
+    if count == 0 {
+        return (key == "j" || key == "k" || key == "g" || key == "G" || key == "\x1b[B" || key == "\x1b[A", 0)
+    }
+    match key {
+        "j" | "\x1b[B" => (true, (sel + 1) % count)
+        "k" | "\x1b[A" => (true, (sel + count - 1) % count)
+        "g" | "\x1b[H" => (true, 0)
+        "G" | "\x1b[F" => (true, count - 1)
+        _ => (false, sel)
+    }
+}
+
+pub fn Dashboard.handle_key(mut d: Dashboard, key: str) -> batatui.Action {
+    if d.overlay != 0 {
+        if key == "q" || key == "\x03" || key == "\x04" { return .Quit }
+        if key == "?" || key == "\x1b" || key == "\r" || key == "\n" {
+            d.overlay = 0
+            return .Redraw
+        }
+        if key == "j" || key == "\x1b[B" { d.help_scroll = min(40, d.help_scroll + 1); return .Redraw }
+        if key == "k" || key == "\x1b[A" { d.help_scroll = sub(d.help_scroll, 1); return .Redraw }
+        if key == "g" { d.help_scroll = 0; return .Redraw }
+        return .Continue
+    }
+    if key == "q" || key == "\x03" || key == "\x04" { return .Quit }
+    if key == "?" { d.overlay = 1; d.help_scroll = 0; return .Redraw }
+    match key {
+        "1" => { d.tab = 0; return .Redraw }
+        "2" => { d.tab = 1; return .Redraw }
+        "3" => { d.tab = 2; return .Redraw }
+        "4" => { d.tab = 3; return .Redraw }
+        "\t" | "\x1b[C" => { d.tab = (d.tab + 1) % TABS; return .Redraw }
+        "\x1b[Z" | "\x1b[D" => { d.tab = (d.tab + TABS - 1) % TABS; return .Redraw }
+        "p" => {
+            d.period = (d.period + 1) % TABS
+            d.model_sel = 0
+            d.agent_sel = 0
+            d.quota_scroll = 0
+            return .Redraw
+        }
+        "P" => {
+            d.period = (d.period + TABS - 1) % TABS
+            d.model_sel = 0
+            d.agent_sel = 0
+            d.quota_scroll = 0
+            return .Redraw
+        }
+        _ => {}
+    }
+    if d.tab == 0 {
+        if key == "c" {
+            d.metric = (d.metric + 1) % 4
+            return .Redraw
+        }
+        return .Continue
+    }
+    if d.tab == 1 {
+        if key == "s" {
+            d.sort = (d.sort + 1) % 4
+            d.model_sel = 0
+            return .Redraw
+        }
+        let snap = d.snapshot()
+        let (moved, sel) = move_sel(d.model_sel, key, snap.usage.models.len())
+        d.model_sel = sel
+        return if moved { .Redraw } else { .Continue }
+    }
+    if d.tab == 2 {
+        let snap = d.snapshot()
+        let n = quota_cards(snap).len()
+        let (moved, sel) = move_sel(d.quota_scroll, key, n)
+        d.quota_scroll = sel
+        return if moved { .Redraw } else { .Continue }
+    }
+    if d.tab == 3 {
+        let snap = d.snapshot()
+        let (moved, sel) = move_sel(d.agent_sel, key, snap.usage.agents.len())
+        d.agent_sel = sel
+        return if moved { .Redraw } else { .Continue }
+    }
+    .Continue
+}
+
+// ------------------------------------------------------------- usage math --
+
+pub fn tokens_total(u: Usage) -> u64 { u.input + u.output }
+
+pub fn pct_errors(calls: u64, errors: u64) -> f64 {
+    if calls == 0 { 0.0 } else { errors.to_f64() * 100.0 / calls.to_f64() }
+}
+
+pub fn cache_hit_rate(u: Usage) -> f64 {
+    let denom = u.input + u.cache_read
+    if denom == 0 { 0.0 } else { u.cache_read.to_f64() * 100.0 / denom.to_f64() }
+}
+
+pub fn cost_per_call(u: Usage) -> f64 {
+    if u.calls == 0 { 0.0 } else { u.cost / u.calls.to_f64() }
+}
+
+pub fn tokens_per_call(u: Usage) -> u64 {
+    if u.calls == 0 { 0 } else { tokens_total(u) / u.calls }
+}
+
+pub fn retry_rate(u: Usage) -> f64 {
+    pct_errors(u.calls, u.retried)
+}
+
+pub fn series_metric(p: SeriesPoint, metric: u64) -> f64 {
+    match metric {
+        0 => p.calls.to_f64()
+        1 => (p.input + p.output).to_f64()
+        2 => p.cost
+        _ => p.errors.to_f64()
+    }
+}
+
+pub fn series_ticks(p: SeriesPoint, metric: u64) -> u64 {
+    match metric {
+        0 => p.calls
+        1 => p.input + p.output
+        2 => (p.cost * 100.0 + 0.5).to_u64()
+        _ => p.errors
+    }
+}
+
+pub fn fmt_metric(v: f64, metric: u64) -> str {
+    match metric {
+        0 => human((v + 0.5).to_u64())
+        1 => human((v + 0.5).to_u64())
+        2 => money_compact(v)
+        _ => human((v + 0.5).to_u64())
+    }
+}
+
+// -------------------------------------------------------------- rankings --
+
+fn model_before(a: ModelRow, b: ModelRow, sort: u64) -> bool {
+    match sort {
+        0 => if a.cost != b.cost { a.cost > b.cost } else { a.calls > b.calls }
+        1 => if a.calls != b.calls { a.calls > b.calls } else { a.cost > b.cost }
+        2 => {
+            let at = tokens_total_vals(a.input, a.output)
+            let bt = tokens_total_vals(b.input, b.output)
+            if at != bt { at > bt } else { a.calls > b.calls }
+        }
+        _ => if a.errors != b.errors { a.errors > b.errors } else { a.calls > b.calls }
+    }
+}
+
+pub fn tokens_total_vals(input: u64, output: u64) -> u64 { input + output }
+
+pub fn models_ranked(usage: Usage, sort: u64) -> Vec<ModelRow> {
+    let out = usage.models.clone()
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && model_before(cur.clone(), out[j - 1].clone(), sort) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+fn agent_before(a: AgentRow, b: AgentRow) -> bool {
+    if a.calls != b.calls { a.calls > b.calls } else { a.cost > b.cost }
+}
+
+pub fn agents_ranked(usage: Usage) -> Vec<AgentRow> {
+    let out = usage.agents.clone()
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && agent_before(cur.clone(), out[j - 1].clone()) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+fn account_before(a: AccountRow, b: AccountRow) -> bool {
+    if a.cost != b.cost { a.cost > b.cost } else { a.calls > b.calls }
+}
+
+pub fn accounts_ranked(usage: Usage) -> Vec<AccountRow> {
+    let out = usage.accounts.clone()
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && account_before(cur.clone(), out[j - 1].clone()) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+pub struct ProviderAgg {
+    pub provider: str
+    pub label: str
+    pub calls: u64
+    pub errors: u64
+    pub tokens: u64
+    pub cost: f64
+    pub routes: u64
+    pub unpriced: u64
+}
+
+fn provider_index(rows: Vec<ProviderAgg>, provider: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].provider == provider { return .Some(i) }
+    }
+    .None
+}
+
+pub fn provider_aggs(usage: Usage) -> Vec<ProviderAgg> {
+    let out: Vec<ProviderAgg> = []
+    for m in usage.models {
+        let key = if m.provider.is_empty() { "direct".clone() } else { m.provider.clone() }
+        let idx = provider_index(out, key.clone()) ?? {
+            out.push(ProviderAgg {
+                provider: key.clone()
+                label: provider_label(key.clone())
+                calls: 0, errors: 0, tokens: 0, cost: 0.0, routes: 0, unpriced: 0
+            })
+            out.len() - 1
+        }
+        out[idx].calls += m.calls
+        out[idx].errors += m.errors
+        out[idx].tokens += m.input + m.output
+        out[idx].cost += m.cost
+        out[idx].routes += 1
+        out[idx].unpriced += m.unpriced
+    }
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && cur.cost > out[j - 1].cost {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+// ---------------------------------------------------------------- quotas --
+
+pub struct FlatWindow {
+    pub group: str
+    pub provider: str
+    pub window: str
+    pub used: f64,
+    pub display: str,
+    pub reset: Option<str>,
+}
+
+pub fn quota_windows(snap: Snapshot) -> Vec<FlatWindow> {
+    let out: Vec<FlatWindow> = []
+    for g in snap.groups {
+        for w in g.windows {
+            out.push(FlatWindow {
+                group: g.label.clone()
+                provider: g.provider.clone()
+                window: w.window.clone()
+                used: w.used ?? 0.0
+                display: w.display.clone() ?? ""
+                reset: w.resetsAt.clone()
+            })
+        }
+    }
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && cur.used > out[j - 1].used {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+pub struct CardWin {
+    pub name: str,
+    pub used: f64,
+    pub display: str,
+    pub reset: Option<str>,
+}
+
+pub struct QuotaCard {
+    pub kind: u64, // 0 windowed, 1 error, 2 empty, 3 balance
+    pub label: str,
+    pub provider: str,
+    pub plan: str,
+    pub account: str,
+    pub worst: f64,
+    pub windows: Vec<CardWin>,
+    pub balance: str,
+    pub error: str,
+}
+
+fn quota_matches(g: QuotaGroup, q: Quota) -> bool {
+    if g.provider != q.provider { return false }
+    let name = q.name.clone()
+    if name.is_empty() { return false }
+    if g.label == name { return q.user.is_none() || q.user is .None }
+    if !g.label.starts_with(name) { return false }
+    match q.user {
+        .Some(u) => g.label.ends_with(u),
+        .None => false,
+    }
+}
+
+fn find_quota_for_group(snap: Snapshot, g: QuotaGroup) -> Option<Quota> {
+    for q in snap.quotas {
+        if quota_matches(g, q.clone()) { return .Some(q.clone()) }
+    }
+    .None
+}
+
+fn find_balance_for(snap: Snapshot, provider: str, name: str, user: Option<str>) -> str {
+    for q in snap.quotas {
+        if q.provider == provider && q.kind is .Some("balance") && q.name == name {
+            match q.user {
+                .Some(u) => {
+                    let wanted = user ?? ""
+                    if u == wanted { return (q.balance ?? "").clone() }
+                }
+                .None => { if user is .None { return (q.balance ?? "").clone() } }
+            }
+        }
+    }
+    ""
+}
+
+fn provider_has_windowed_group(groups: Vec<QuotaGroup>, provider: str, name: str, user: Option<str>) -> bool {
+    for g in groups {
+        if g.provider != provider { continue }
+        if g.label == name && (user is .None || user is .Some("")) { return true }
+        if !name.is_empty() && g.label.starts_with(name) {
+            match user {
+                .Some(u) => { if g.label.ends_with(u) { return true } }
+                .None => { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn quota_cards(snap: Snapshot) -> Vec<QuotaCard> {
+    let out: Vec<QuotaCard> = []
+    for g in snap.groups {
+        let q = find_quota_for_group(snap.clone(), g.clone())
+        let wins: Vec<CardWin> = []
+        for w in g.windows {
+            wins.push(CardWin {
+                name: w.window.clone()
+                used: w.used ?? 0.0
+                display: w.display.clone() ?? ""
+                reset: w.resetsAt.clone()
+            })
+        }
+        let plan = match q {
+            .Some(quota) => quota.plan.clone() ?? quota.kind.clone() ?? "",
+            .None => "",
+        }
+        let account = match q {
+            .Some(quota) => quota.user.clone() ?? "",
+            .None => "",
+        }
+        let balance = match q {
+            .Some(quota) => find_balance_for(snap.clone(), g.provider.clone(), quota.name.clone(), quota.user.clone()),
+            .None => "",
+        }
+        out.push(QuotaCard {
+            kind: 0
+            label: g.label.clone()
+            provider: g.provider.clone()
+            plan
+            account
+            worst: g.worst ?? 0.0
+            windows: move wins
+            balance
+            error: ""
+        })
+    }
+    // Accounts with no windows: auth errors, empty plans, and standalone balances.
+    for q in snap.quotas {
+        if !q.windows.is_empty() { continue }
+        let user_text = match q.user {
+            .Some(u) => u.clone(),
+            .None => "",
+        }
+        if provider_has_windowed_group(snap.groups.clone(), q.provider.clone(), q.name.clone(), q.user.clone()) {
+            continue
+        }
+        if q.error is .Some(err_text) {
+            out.push(QuotaCard {
+                kind: 1
+                label: q.name.clone()
+                provider: q.provider.clone()
+                plan: q.kind.clone() ?? ""
+                account: user_text
+                worst: 0.0
+                windows: []
+                balance: ""
+                error: err_text.clone()
+            })
+        } else if q.balance is .Some(bal_text) {
+            out.push(QuotaCard {
+                kind: 3
+                label: q.name.clone()
+                provider: q.provider.clone()
+                plan: "balance".clone()
+                account: user_text
+                worst: 0.0
+                windows: []
+                balance: bal_text.clone()
+                error: ""
+            })
+        } else {
+            out.push(QuotaCard {
+                kind: 2
+                label: q.name.clone()
+                provider: q.provider.clone()
+                plan: q.kind.clone() ?? ""
+                account: user_text
+                worst: 0.0
+                windows: []
+                balance: ""
+                error: ""
+            })
+        }
+    }
+    out
+}
+
+pub fn critical_windows(snap: Snapshot) -> u64 {
+    let n: u64 = 0
+    for w in quota_windows(snap) { if w.used >= 80.0 { n += 1 } }
+    n
+}
+
+pub fn exhausted_windows(snap: Snapshot) -> u64 {
+    let n: u64 = 0
+    for w in quota_windows(snap) { if w.used >= 100.0 { n += 1 } }
+    n
+}

@@ -1,0 +1,205 @@
+namespace kaiusage
+
+// JSON model for `aiusage --json` plus the combined live-refresh payload.
+// Every optional or varying key is Option<T> or has a default, so the same
+// structs decode today's file, the 30-day rollup and the all-time rollup.
+
+@derive(std.Json)
+pub struct Window {
+    pub name: str = ""
+    pub used: Option<f64> = .None
+    pub remaining: Option<f64> = .None
+    pub resetsAt: Option<str> = .None
+    pub display: Option<str> = .None
+    pub holdsWhy: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Quota {
+    pub provider: str = ""
+    pub name: str = ""
+    pub kind: Option<str> = .None
+    pub plan: Option<str> = .None
+    pub user: Option<str> = .None
+    pub windows: Vec<Window> = []
+    pub error: Option<str> = .None
+    pub balance: Option<str> = .None
+    pub last: bool = false
+    pub readAt: Option<str> = .None
+    pub lastServedAt: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct GroupWindow {
+    pub window: str = ""
+    pub used: Option<f64> = .None
+    pub display: Option<str> = .None
+    pub resetsAt: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct QuotaGroup {
+    pub label: str = ""
+    pub provider: str = ""
+    pub kind: Option<str> = .None
+    pub windows: Vec<GroupWindow> = []
+    pub worst: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct SeriesPoint {
+    pub label: str = ""
+    pub time: str = ""
+    pub calls: u64 = 0
+    pub errors: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub reasoning: u64 = 0
+    pub cost: f64 = 0.0
+    pub unpriced: u64 = 0
+}
+
+@derive(std.Json)
+pub struct AgentRow {
+    pub id: str = ""
+    pub calls: u64 = 0
+    pub errors: u64 = 0
+    pub retried: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub reasoning: u64 = 0
+    pub cost: f64 = 0.0
+    pub unpriced: u64 = 0
+    pub timed: u64 = 0
+    pub ttft_ms: u64 = 0
+    pub name: str = ""
+    pub icon: str = ""
+}
+
+@derive(std.Json)
+pub struct ModelRow {
+    pub id: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub host: Option<str> = .None
+    pub calls: u64 = 0
+    pub errors: u64 = 0
+    pub retried: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub reasoning: u64 = 0
+    pub cost: f64 = 0.0
+    pub unpriced: u64 = 0
+    pub timed: u64 = 0
+    pub ttft_ms: u64 = 0
+    pub name: str = ""
+    pub sub: str = ""
+    pub icon: str = ""
+}
+
+@derive(std.Json)
+pub struct AccountRow {
+    pub id: str = ""
+    pub provider: str = ""
+    pub account: str = ""
+    pub calls: u64 = 0
+    pub errors: u64 = 0
+    pub retried: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub reasoning: u64 = 0
+    pub cost: f64 = 0.0
+    pub unpriced: u64 = 0
+    pub timed: u64 = 0
+    pub ttft_ms: Option<u64> = .None
+    pub name: str = ""
+    pub sub: str = ""
+    pub icon: str = ""
+}
+
+@derive(std.Json)
+pub struct Usage {
+    pub period: str = ""
+    pub since: str = ""
+    pub calls: u64 = 0
+    pub errors: u64 = 0
+    pub retried: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub reasoning: u64 = 0
+    pub cost: f64 = 0.0
+    pub unpriced: u64 = 0
+    pub timed: u64 = 0
+    pub ttft_ms: u64 = 0
+    pub bucket: str = ""
+    pub series: Vec<SeriesPoint> = []
+    pub sessionCount: u64 = 0
+    pub agents: Vec<AgentRow> = []
+    pub models: Vec<ModelRow> = []
+    pub accounts: Vec<AccountRow> = []
+    pub path: str = ""
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub usage: Usage = Usage {}
+    pub quotas: Vec<Quota> = []
+    pub groups: Vec<QuotaGroup> = []
+    pub notes: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct PeriodBundle {
+    pub today: Snapshot = Snapshot {}
+    pub week: Snapshot = Snapshot {}
+    pub month: Snapshot = Snapshot {}
+    pub all: Snapshot = Snapshot {}
+}
+
+@derive(std.Json)
+pub struct FrameError {
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct LivePayload {
+    pub captured_at: str = ""
+    pub source_host: str = ""
+    pub periods: PeriodBundle
+}
+
+pub fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        usage: Usage { agents: [], models: [], accounts: [], series: [] }
+        quotas: [], groups: [], notes: []
+    }
+}
+
+/// Decode one aiusage document; any malformed shape degrades to an empty snapshot.
+pub fn decode_snapshot(raw: str) -> Snapshot {
+    try {
+        let snapshot = std.json.decode<Snapshot>(raw)?
+        snapshot
+    } catch {
+        std.json.Bad { .. } => empty_snapshot(),
+    }
+}
+
+pub fn decode_live(raw: str) -> Option<LivePayload> {
+    try {
+        let payload = std.json.decode<LivePayload>(raw)?
+        .Some(payload)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "captured_at": "2026-12-25T08:07:58Z",
+  "source_host": "tracker-host",
+  "source": "aiusage --json --period {today,7d,30d,all}",
+  "note": "Sanitized demo snapshot: account labels anonymized; magnitudes preserved."
+}

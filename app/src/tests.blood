@@ -1,0 +1,329 @@
+namespace kaiusage
+
+// Pure tests: snapshot integrity, arithmetic, formatting, key handling and
+// headless render smoke coverage across tabs, periods and terminal sizes.
+
+fn test_dashboard(period: u64) -> Dashboard {
+    let d = Dashboard.bundled()
+    d.select_period(period)
+    d
+}
+
+fn render_text(d: Dashboard, w: u64, h: u64, now: i64) -> str {
+    let sink = batatui.TestBackend.new(w, h)
+    let t = batatui.Terminal {}
+    let area = sink.screen.area
+    t.draw(mut sink, area) { mut f =>
+        draw_dashboard(mut f.buffer, area, d.clone(), now)
+    }
+    sink.screen.plain()
+}
+
+fn sum_agent_calls(u: Usage) -> u64 {
+    let s: u64 = 0
+    for a in u.agents { s += a.calls }
+    s
+}
+
+fn sum_model_calls(u: Usage) -> u64 {
+    let s: u64 = 0
+    for m in u.models { s += m.calls }
+    s
+}
+
+fn sum_model_cost(u: Usage) -> f64 {
+    let s: f64 = 0.0
+    for m in u.models { s += m.cost }
+    s
+}
+
+fn abs_f(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
+test "all four bundled snapshots decode and reconcile" {
+    let days = test_dashboard(0)
+    let week = test_dashboard(1)
+    let month = test_dashboard(2)
+    let all = test_dashboard(3)
+    let snaps = [days.snapshot(), week.snapshot(), month.snapshot(), all.snapshot()]
+    let periods = ["today", "7d", "30d", "all"]
+    let counts = [24u64, 7u64, 30u64, 11u64]
+    let calls = [0u64, 6255u64, 80351u64, 239665u64]
+    for i in 0..4 {
+        let s = snaps[i].clone()
+        let u = s.usage.clone()
+        assert u.period == periods[i]
+        assert u.calls == calls[i]
+        assert u.series.len() == counts[i]
+        // "today" in the bundled snapshot is just after local midnight (empty);
+        // the rollups are populated. Both shapes must reconcile.
+        if i == 0 {
+            assert u.agents.is_empty() && u.models.is_empty() && u.accounts.is_empty()
+            assert u.cost == 0.0
+        } else {
+            assert u.agents.len() >= 4
+            assert u.models.len() >= 18
+            assert u.accounts.len() >= 3
+            let cost_delta = abs_f(sum_model_cost(u.clone()) - u.cost)
+            assert cost_delta < 0.02
+        }
+        assert s.quotas.len() == 10
+        assert s.groups.len() == 5
+        assert sum_agent_calls(u.clone()) == u.calls
+        assert sum_model_calls(u.clone()) == u.calls
+        // every window has a name; used percentages are within 0..100
+        for g in s.groups.clone() {
+            for w in g.windows.clone() {
+                let used = w.used ?? 0.0
+                assert used >= 0.0 && used <= 100.0
+            }
+        }
+    }
+    assert month.snapshot().usage.sessionCount == 3
+    assert all.snapshot().usage.sessionCount == 3
+    assert month.snapshot().usage.cost > 450.0
+    assert all.snapshot().usage.cost > 1800.0
+}
+
+test "derived analytics are total on empty data and correct on bundled data" {
+    let empty = Usage {}
+    assert tokens_total(empty.clone()) == 0
+    assert pct_errors(0, 0) == 0.0
+    assert cache_hit_rate(empty.clone()) == 0.0
+    assert cost_per_call(empty.clone()) == 0.0
+    assert tokens_per_call(empty.clone()) == 0
+    assert per_million(1.0, 0) == 0.0
+
+    let u = test_dashboard(2).snapshot().usage
+    assert tokens_total(u.clone()) == 471351401
+    assert tokens_per_call(u.clone()) == 5866
+    let hit = cache_hit_rate(u.clone())
+    assert hit > 95.0 && hit < 97.0
+    let er = pct_errors(u.calls, u.errors)
+    assert er > 0.9 && er < 1.0
+    // cache_read on this 30d snapshot is a little over 23x input
+    let ratio = u.cache_read.to_f64() / u.input.to_f64()
+    assert ratio > 22.0 && ratio < 25.0
+}
+
+test "number formatting keeps precision, signs and separators" {
+    assert commas(0) == "0"
+    assert commas(999) == "999"
+    assert commas(1000) == "1,000"
+    assert commas(84688) == "84,688"
+    assert commas(1234567) == "1,234,567"
+    assert human(0) == "0"
+    assert human(999) == "999"
+    assert human(1500) == "1.5K"
+    assert human(84688) == "84.7K"
+    assert human(419349419) == "419.35M"
+    assert human(27063736256) == "27.06B"
+    assert money(0.0) == "$$0.00"
+    assert money(0.5696) == "$$0.57"
+    assert money(468.1976) == "$$468.20"
+    assert money(1883.718) == "$$1,883.72"
+    assert money(0.0044) == "$$0.0044"
+    assert unit_money(0.0055) == "$$0.0055"
+    assert unit_money(0.0421) == "$$0.0421"
+    assert unit_money(1.5) == "$$1.50"
+    assert pct0(99.6) == "100%"
+    assert pct1(56.7) == "56.7%"
+    assert pct2(0.947) == "0.95%"
+    assert fixed(12.345, 2, 100) == "12.35"
+    assert fixed(0.0, 1, 10) == "0.0"
+}
+
+test "clipping respects display width and preserves colour-free text" {
+    assert clip("abcdef", 10) == "abcdef"
+    assert clip("abcdef", 4) == "abc…"
+    assert clip("abcdef", 1) == "…"
+    assert clip("abcdef", 0) == ""
+    assert clip("a·b·c", 4) == "a·b…"
+    assert clip_left("abcdef", 4) == "…def"
+    assert clip_left("abcdef", 10) == "abcdef"
+    assert pad_left("7", 3) == "  7"
+    assert pad_right("7", 3) == "7  "
+    assert pad_zeros(7, 4) == "0007"
+    assert pad_zeros(12345, 2) == "12345"
+}
+
+test "RFC 3339 parsing handles offsets, fractions and reset stamps" {
+    let z = parse_epoch("2026-12-25T12:39:33Z") ?? 0
+    let off = parse_epoch("2026-12-25T04:39:33-08:00") ?? 0
+    assert z == off
+    assert z > 0
+    assert reset_stamp(z) == "Fri 25 Dec · 12:39 UTC"
+    assert reset_stamp_opt(.Some("2026-12-25T04:39:33-08:00".clone())) == "Fri 25 Dec · 12:39 UTC"
+    assert reset_stamp_opt(.None) == "no reset reported"
+    let with_frac = parse_epoch("2026-12-25T12:39:33.123456789Z") ?? 0
+    assert with_frac == z
+    assert countdown(.Some("2026-12-25T12:39:33Z".clone()), z - 3660) == "1h 1m"
+    assert countdown(.Some("2026-12-25T12:39:33Z".clone()), z + 60) == "now"
+    assert countdown(.None, z) == "—"
+    assert countdown_epoch(z + 90061, z) == "1d 1h"
+    assert parse_epoch("not a timestamp") is .None
+    assert parse_epoch("2026-13-40T99:99:99Z") is .None
+    assert epoch_day("2026-12-25T00:00:00Z") == .Some((2026i32, 12u8, 25u8))
+}
+
+test "quota cards keep worst-first order and surface every special account" {
+    let snap = test_dashboard(2).snapshot()
+    let wins = quota_windows(snap.clone())
+    assert wins.len() == 13
+    assert wins[0].used >= wins[1].used
+    assert exhausted_windows(snap.clone()) == 1
+    assert critical_windows(snap.clone()) == 3
+    let cards = quota_cards(snap.clone())
+    assert cards.len() == 8
+    assert cards[0].kind == 0 && cards[0].provider == "codex"
+    assert cards[0].worst == 100.0
+    assert cards[0].windows.len() == 1
+    // Compact single-window cards must still be drawable at height 3.
+    assert card_height(cards[0].clone(), true) == 3
+    assert card_height(cards[0].clone(), false) == 4
+    // A balance-only provider and the auth failure both get their own cards.
+    let errs: u64 = 0
+    let bals: u64 = 0
+    let empties: u64 = 0
+    for c in cards.clone() {
+        if c.kind == 1 { errs += 1; assert c.error == "Unauthorized" && c.account == "bob@example.com" }
+        if c.kind == 3 { bals += 1; assert c.balance == "$$0.00" && c.label == "Ollama Cloud" }
+        if c.kind == 2 { empties += 1 }
+    }
+    assert errs == 1 && bals == 1 && empties == 1
+    let (kind, msg) = attention(snap.clone())
+    assert kind == 2
+    assert msg.contains("exhausted") && msg.contains("Unauthorized") && msg.contains("1,354")
+}
+
+test "ranking orders each metric and leaves the source rows intact" {
+    let u = test_dashboard(2).snapshot().usage
+    let by_cost = models_ranked(u.clone(), 0)
+    assert by_cost[0].name == "gpt-6.2-sol" && by_cost[0].cost > 229.0
+    let by_calls = models_ranked(u.clone(), 1)
+    assert by_calls[0].name == "deepseek/deepseek-v4.1-flash" && by_calls[0].calls == 52995
+    let by_tokens = models_ranked(u.clone(), 2)
+    assert by_tokens[0].input + by_tokens[0].output == 273665581
+    let by_errors = models_ranked(u.clone(), 3)
+    assert by_errors[0].errors == 533
+    assert u.models[0].name == "deepseek/deepseek-v4.1-flash" // source order untouched
+    let ag = agents_ranked(u.clone())
+    assert ag[0].id == "hermes" && ag[0].calls == 66114
+    let ac = accounts_ranked(u.clone())
+    assert ac[0].account == "bob@example.com" && ac[0].cost > 237.0
+    let prov = provider_aggs(u.clone())
+    assert prov.len() == 6
+    assert prov[0].provider == "codex" && prov[0].cost > 356.0
+}
+
+test "key handling covers navigation, periods, sort, selection and help" {
+    let d = Dashboard.bundled()
+    assert d.period == 2 && d.tab == 0
+    let _ = d.handle_key("p")
+    assert d.period == 3
+    let _ = d.handle_key("P")
+    assert d.period == 2
+    let _ = d.handle_key("3")
+    assert d.tab == 2
+    let _ = d.handle_key("\t")
+    assert d.tab == 3
+    let _ = d.handle_key("1")
+    assert d.tab == 0
+    let _ = d.handle_key("c")
+    assert d.metric == 1
+    let _ = d.handle_key("2")
+    let _ = d.handle_key("s")
+    assert d.sort == 1
+    let _ = d.handle_key("G")
+    assert d.model_sel == 35
+    let _ = d.handle_key("j")
+    assert d.model_sel == 0
+    let _ = d.handle_key("k")
+    assert d.model_sel == 35
+    let _ = d.handle_key("g")
+    assert d.model_sel == 0
+    let _ = d.handle_key("?")
+    assert d.overlay == 1
+    let _ = d.handle_key("j")
+    assert d.help_scroll == 1
+    let _ = d.handle_key("\x1b")
+    assert d.overlay == 0
+    let _ = d.handle_key("q")
+    assert d.handle_key("4") != .Quit
+}
+
+test "headless frames render every view at wide, medium and narrow sizes" {
+    let now = 1798182600i64 // 2026-12-25T08:30:00Z, near the captured snapshot
+    let sizes = [(160u64, 44u64), (120u64, 36u64), (100u64, 30u64), (80u64, 24u64), (60u64, 20u64)]
+    let needles = ["USAGE PULSE", "MODEL ROUTES", "QUOTAS", "EFFICIENCY // DERIVED"]
+    for sz in sizes {
+        let (w, h) = sz
+        for tab in 0..4 {
+            let d = test_dashboard(2)
+            d.tab = tab
+            let text = render_text(d, w, h, now)
+            let lines = text.split("\n")
+            // trailing newline produces an empty final element
+            assert lines.len() >= h
+            for i in 0..min(h, lines.len()) { assert batatui.width(lines[i]) == w }
+            assert text.contains(needles[tab]) || (tab == 2 && w < 90 && text.contains("EXHAUSTED"))
+            assert text.contains("KAIUSAGE") || text.contains("◆ KAI")
+        }
+    }
+}
+
+test "overview renders all periods and both extra metrics without overflow" {
+    let now = 1798182600i64
+    let d0 = test_dashboard(0)
+    let t0 = render_text(d0, 160, 44, now)
+    assert t0.contains("$$0.00") && t0.contains("CALLS / hour") && t0.contains("TODAY") && t0.contains("No activity recorded")
+    let d1 = test_dashboard(1)
+    let t1 = render_text(d1, 160, 44, now)
+    assert t1.contains("$$19.30") && t1.contains("CALLS / day") && t1.contains("7D")
+    let d3 = test_dashboard(3)
+    let t3 = render_text(d3, 160, 44, now)
+    assert t3.contains("$$1,883.72") && t3.contains("CALLS / week") && t3.contains("ALL")
+    let dm = test_dashboard(2)
+    dm.metric = 1
+    let tm = render_text(dm, 160, 44, now)
+    assert tm.contains("TOKENS / day") && tm.contains("471.35M")
+    dm.metric = 3
+    let te = render_text(dm, 160, 44, now)
+    assert te.contains("ERRORS / day")
+}
+
+test "live payload decoding rejects garbage and applies valid frames" {
+    let bad = decode_live("{\"not\":\"a payload\"}")
+    assert bad is .None
+    let err = std.json.decode<FrameError>("{\"error\":\"ssh timed out\"}") ?? FrameError {}
+    assert err.error == "ssh timed out"
+    let payload = "{\"captured_at\":\"2026-12-25T08:00:00Z\",\"source_host\":\"k-server\",\"periods\":{\"today\":{},\"week\":{},\"month\":{},\"all\":{}}}"
+    let ok = decode_live(payload)
+    assert ok is .Some
+    // An error frame has no "periods" member, so it must never decode as a live payload.
+    assert decode_live("{\"error\":\"ssh timed out\"}") is .None
+    let d = Dashboard.bundled()
+    match ok {
+        .Some(pl) => {
+            d.apply_live(pl)
+            assert d.live && !d.refreshing && d.captured_epoch > 0
+            assert d.snapshot().usage.calls == 0
+            assert d.handle_key("p") == .Redraw
+        }
+        .None => assert false
+    }
+}
+
+test "help overlay paints above the page and remains bounded at short heights" {
+    let now = 1798182600i64
+    let d = test_dashboard(2)
+    d.overlay = 1
+    let t = render_text(d.clone(), 100, 30, now)
+    assert t.contains("HELP & KEYMAP")
+    assert t.contains("NAVIGATION")
+    assert t.contains("ESC closes")
+    d.help_scroll = 40
+    let t2 = render_text(d.clone(), 80, 24, now)
+    assert t2.contains("HELP & KEYMAP")
+    // The dialog never escapes the frame.
+    for line in t2.split("\n") { assert batatui.width(line) <= 80 }
+}

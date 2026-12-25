@@ -1,0 +1,23 @@
+namespace kaiusage
+
+pub fn draw_dashboard(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    clear_screen(mut b)
+    if area.w < 24 || area.h < 6 { return }
+    let head = batatui.rect(area.x, area.y, area.w, 2)
+    draw_header(mut b, head, d, now)
+    let footer_h: u64 = 1
+    let content_y = area.y + 2
+    let content_h = sub(sub(area.h, 2), footer_h)
+    let content = batatui.rect(area.x, content_y, area.w, content_h)
+    match d.tab {
+        0 => draw_overview(mut b, content, d, now)
+        1 => draw_models(mut b, content, d, now)
+        2 => draw_quotas(mut b, content, d, now)
+        3 => draw_agents(mut b, content, d, now)
+        _ => draw_overview(mut b, content, d, now)
+    }
+    if d.overlay != 0 {
+        let _ = draw_help(mut b, content, d)
+    }
+    draw_footer(mut b, area, d, now)
+}

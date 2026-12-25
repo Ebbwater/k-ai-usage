@@ -1,0 +1,22 @@
+id = "kaiusage.pane"
+name = "KAIUSAGE pane"
+version = "1.0.0"
+min_herdr_version = "0.7.0"
+description = "Keep a pinned KAIUSAGE dashboard workspace open across Herdr restarts"
+platforms = ["linux"]
+
+# Runs once per Herdr server start, after the session is restored, so a restart
+# that brings panes back as plain shells puts the dashboard back up.
+[[startup]]
+command = ["python3", "ensure_pane.py"]
+
+# Same code on demand: herdr plugin action invoke kaiusage.pane.pin
+[[actions]]
+id = "pin"
+title = "Pin KAIUSAGE pane"
+command = ["python3", "ensure_pane.py", "--focus", "--verbose"]
+
+[[actions]]
+id = "check"
+title = "Check KAIUSAGE pane"
+command = ["python3", "ensure_pane.py", "--check", "--verbose"]

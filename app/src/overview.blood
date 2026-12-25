@@ -1,0 +1,616 @@
+namespace kaiusage
+
+// Overview: period health, a hand-drawn usage pulse, quota runway and the two
+// leaderboards. Built for wide terminals first, then folded for 80–110 cols.
+
+fn metric_color(metric: u64) -> batatui.Color {
+    match metric { 0 => accent(), 1 => violet(), 2 => amber(), _ => rose() }
+}
+
+/// (severity 0 clear / 1 watch / 2 critical, message)
+pub fn attention(snap: Snapshot) -> (u64, str) {
+    let windows = quota_windows(snap.clone())
+    let exhaust: u64 = 0
+    let high: u64 = 0
+    let first = ""
+    for w in windows {
+        if w.used >= 100.0 {
+            exhaust += 1
+            if first.is_empty() { first = "${w.group} · ${w.window}".clone() }
+        }
+        if w.used >= 80.0 { high += 1 }
+    }
+    let msg = ""
+    if exhaust > 0 {
+        msg.push("$first exhausted")
+    }
+    if high > 0 {
+        if !msg.is_empty() { msg.push("  ·  ") }
+        msg.push("$high window")
+        if high != 1 { msg.push("s") }
+        msg.push(" ≥80%")
+    }
+    let notes = snap.notes.len()
+    if notes > 0 {
+        if !msg.is_empty() { msg.push("  ·  ") }
+        msg.push("$notes auth issue")
+        if notes != 1 { msg.push("s") }
+        msg.push(" (${clip(snap.notes[0].clone(), 34)})")
+    }
+    let unpriced = snap.usage.unpriced
+    if unpriced > 0 {
+        if !msg.is_empty() { msg.push("  ·  ") }
+        msg.push("${commas(unpriced)} unpriced call")
+        if unpriced != 1 { msg.push("s") }
+        msg.push(" excluded from spend")
+    }
+    if msg.is_empty() {
+        msg.push("No quota window above 80%  ·  every reporting account is inside its limit")
+    }
+    let kind: u64 = if exhaust > 0 || notes > 0 { 2 } else if high > 0 { 1 } else { 0 }
+    (kind, move msg)
+}
+
+pub fn draw_attention(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot) {
+    let (kind, full_message) = attention(snap.clone())
+    let message = full_message
+    if area.w < 150 {
+        // Narrow rails: keep the counts, drop the prose.
+        let wins = quota_windows(snap.clone())
+        let ex: u64 = 0
+        let hi: u64 = 0
+        for w in wins { if w.used >= 100.0 { ex += 1 }; if w.used >= 80.0 { hi += 1 } }
+        let short = ""
+        if ex > 0 { short.push("$ex exhausted") }
+        if hi > 0 { if !short.is_empty() { short.push(" · ") }; short.push("$hi ≥80%") }
+        if snap.notes.len() > 0 { if !short.is_empty() { short.push(" · ") }; short.push("${snap.notes.len()} auth issue".clone()); if snap.notes.len() != 1 { short.push("s") } }
+        if snap.usage.unpriced > 0 { if !short.is_empty() { short.push(" · ") }; short.push("${commas(snap.usage.unpriced)} unpriced calls") }
+        if short.is_empty() { short.push("all windows below 80%") }
+        message = move short
+    }
+    if kind == 2 {
+        rail(mut b, area, "ATTENTION", message, rose(), .Rgb(0x20, 0x10, 0x19))
+    } else if kind == 1 {
+        rail(mut b, area, "WATCH", message, amber(), .Rgb(0x1E, 0x18, 0x0D))
+    } else {
+        rail(mut b, area, "ALL CLEAR", message, accent(), .Rgb(0x0A, 0x1D, 0x1F))
+    }
+}
+
+// ------------------------------------------------------------- pulse chart --
+
+fn spark_values(snap: Snapshot, metric: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in snap.usage.series { out.push(series_ticks(p, metric)) }
+    out
+}
+
+fn draw_pulse(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Dashboard, now: i64) {
+    let metric = d.metric
+    let col = metric_color(metric)
+    let bucket = bucket_label(snap.usage.bucket.clone())
+    let right = "${metric_label(metric)} / ${bucket}"
+    if area.w < 52 { right = "" }
+    let inner = panel(mut b, area, "01", "USAGE PULSE", col, right, false)
+    if inner.w < 8 || inner.h < 2 { return }
+    let series = snap.usage.series.clone()
+    if series.is_empty() {
+        let _ = b.write(inner.row(0), "No usage buckets returned for this period.", batatui.fg(muted()))
+        return
+    }
+    let n = series.len()
+    let peak: f64 = 0.0
+    let total: f64 = 0.0
+    for p in series {
+        let v = series_metric(p.clone(), metric)
+        peak = if v > peak { v } else { peak }
+        total += v
+    }
+    let avg = total / n.to_f64()
+    let peak_txt = if metric == 2 { money(peak) } else { fmt_metric(peak, metric) }
+    let avg_txt = if metric == 2 { money(avg) } else { fmt_metric(avg, metric) }
+    let total_value = if metric == 2 { snap.usage.cost } else { total }
+    let total_txt = if metric == 2 { money(total_value) } else { fmt_metric(total_value, metric) }
+
+    let y = inner.y
+    let chart_h = inner.h
+    if inner.h >= 8 {
+        let head = batatui.rich([
+            batatui.span("PEAK ", batatui.fg(faint())),
+            batatui.span(peak_txt, batatui.Style { fg: col, add: BOLD }),
+            batatui.span("   AVG ", batatui.fg(faint())),
+            batatui.span(avg_txt, batatui.fg(text())),
+            batatui.span("   TOTAL ", batatui.fg(faint())),
+            batatui.span(total_txt, batatui.fg(text())),
+            batatui.span("   ${clip(metric_unit(metric), 8)}", batatui.fg(faint())),
+        ])
+        head.render(inner.row(0), mut b)
+        y += 1
+        chart_h = sub(inner.h, 2) // summary + x labels
+    } else {
+        chart_h = sub(inner.h, 1)
+    }
+    if chart_h < 2 || peak <= 0.0 {
+        let _ = b.write(batatui.rect(inner.x, y, inner.w, 1), "No activity recorded in this series.", batatui.fg(faint()))
+        return
+    }
+
+    // Gutter for y-scale labels.
+    let peak_lbl = fmt_metric(peak, metric)
+    let half_lbl = fmt_metric(peak / 2.0, metric)
+    let gutter: u64 = 0
+    if inner.w >= 46 {
+        gutter = max(batatui.width(peak_lbl), batatui.width(half_lbl)) + 2
+    }
+    let plot_x = inner.x + gutter
+    let plot_w = sub(inner.w, gutter)
+    if plot_w < 4 { return }
+    let plot_top = y
+    let plot_bottom = y + chart_h - 1
+
+    // Quiet dotted grid at 0 / 50 / 100%.
+    for g in 0..3 {
+        let gy = match g { 0 => plot_top, 1 => plot_top + sub(chart_h, 1) / 2, _ => plot_bottom }
+        let _ = b.write(batatui.rect(plot_x, gy, plot_w, 1), batatui.repeat("┄", plot_w), batatui.fg(ghost()))
+        if gutter > 0 {
+            let lbl = match g { 0 => peak_lbl.clone(), 1 => half_lbl.clone(), _ => "0".clone() }
+            let _ = b.write(batatui.rect(inner.x, gy, sub(gutter, 1), 1), pad_left(clip(lbl, sub(gutter, 1)), sub(gutter, 1)), batatui.fg(faint()))
+        }
+    }
+
+    // Bar geometry: prefer chunky bars, fall back to 1-cell columns for 30d.
+    let step = std.num.clamp(plot_w / n, 1, 6)
+    let bar_w = if step >= 3 { step - 1 } else { 1 }
+    let used_w = if step == 1 { n } else { n * step - 1 }
+    let start_x = plot_x + sub(plot_w, used_w) / 2
+    let ticks_per_cell = chart_h * 8
+
+    for i in 0..n {
+        let p = series[i].clone()
+        let v = series_metric(p.clone(), metric)
+        if v <= 0.0 { continue }
+        let ticks = (v / peak * ticks_per_cell.to_f64() + 0.5).to_u64()
+        let hot_bar = v >= peak * 0.72
+        let last = i + 1 == n
+        let bar_col = if last { sky() } else { col }
+        let bar_style = batatui.Style { fg: bar_col, add: if hot_bar { BOLD } else { DIM } }
+        let bx = start_x + i * step
+        for r in 0..chart_h {
+            let base = r * 8
+            let top_y = plot_bottom - r
+            if ticks >= base + 8 {
+                for c in 0..bar_w { b.set(bx + c, top_y, "█", bar_style) }
+            } else if ticks > base {
+                let sym = bar_symbol_print((ticks - base).to_f64() / 8.0)
+                for c in 0..bar_w { b.set(bx + c, top_y, sym, batatui.Style { fg: bar_col, add: BOLD }) }
+                break
+            } else { break }
+        }
+    }
+    // Re-assert the baseline so zero buckets still read as a clean axis.
+    let _ = b.write(batatui.rect(plot_x, plot_bottom, plot_w, 1), batatui.repeat("─", plot_w), batatui.fg(ghost()))
+    for i in 0..n {
+        let p = series[i].clone()
+        let v = series_metric(p, metric)
+        if v <= 0.0 { continue }
+        let ticks = (v / peak * ticks_per_cell.to_f64() + 0.5).to_u64()
+        if ticks < 8 {
+            // Tiny but nonzero: lift it one cell above the baseline so it is visible.
+            let bx = start_x + i * step
+            for c in 0..bar_w { b.set(bx + c, plot_bottom - 1, "▁", batatui.Style { fg: col, add: BOLD }) }
+        }
+    }
+
+    // X labels under the plot.
+    let label_y = y + chart_h
+    if label_y < inner.bottom() {
+        let first = series[0].label.clone()
+        let last = series[n - 1].label.clone()
+        let _ = b.write(batatui.rect(plot_x, label_y, min(batatui.width(first), plot_w), 1), first, batatui.fg(faint()))
+        let tail = "${last} · in progress"
+        let tail_w = batatui.width(tail)
+        let tail_x = sub(inner.right(), tail_w)
+        if inner.w >= 44 && tail_w <= plot_w {
+            let _ = b.write(batatui.rect(tail_x, label_y, batatui.width(last), 1), last, batatui.fg(muted()))
+            let _ = b.write(batatui.rect(tail_x + batatui.width(last), label_y, batatui.width(" · in progress"), 1), " · in progress", batatui.fg(amber()))
+            // One middle label when the axis is wide enough.
+            if inner.w >= 76 && n >= 4 {
+                let mid = n / 2
+                let mw = batatui.width(series[mid].label.clone())
+                let mx = start_x + mid * step + bar_w / 2
+                if mx > plot_x + batatui.width(first) + 3 && mx + mw + 3 < tail_x {
+                    let _ = b.write(batatui.rect(mx, label_y, mw, 1), series[mid].label.clone(), batatui.fg(faint()))
+                }
+            }
+        } else {
+            let _ = b.write(batatui.rect(sub(inner.right(), min(batatui.width(last), plot_w)), label_y, min(batatui.width(last), plot_w), 1), last, batatui.fg(muted()))
+        }
+    }
+}
+
+fn bar_symbol_print(frac: f64) -> str {
+    let n = (frac * 8.0 + 0.5).to_u64()
+    match n { 0 => " ", 1 => "▁", 2 => "▂", 3 => "▃", 4 => "▄", 5 => "▅", 6 => "▆", 7 => "▇", _ => "█" }
+}
+
+// ----------------------------------------------------------- quota runway --
+
+fn draw_runway(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, now: i64, d: Dashboard) {
+    let _ = d
+    let groups = snap.groups.clone()
+    let flat = quota_windows(snap.clone())
+    let worst: f64 = if flat.is_empty() { 0.0 } else { flat[0].used }
+    let right = ""
+    if area.w >= 52 { right = "${groups.len()} accounts · ${flat.len()} windows" }
+    let hot = worst >= 95.0
+    let inner = panel(mut b, area, "02", "QUOTA RUNWAY", severity(worst), right, hot)
+    if inner.w < 16 || inner.h < 2 { return }
+    if groups.is_empty() {
+        let _ = b.write(inner.row(0), "No subscription windows reported.", batatui.fg(muted()))
+        return
+    }
+    let have_footer = inner.h >= 9
+    let footer_rows: u64 = if have_footer { 3 } else { 0 }
+    let body_h = sub(inner.h, footer_rows)
+    // Prefer a blank row between accounts; fall back to two-row blocks on short panes.
+    let per: u64 = 2
+    if groups.len() * 3 <= body_h { per = 3 }
+    let need_more_note = !have_footer && groups.len() * per > body_h
+    let avail_h = if need_more_note { sub(body_h, 1) } else { body_h }
+    let shown = min(groups.len(), avail_h / per)
+    if shown == 0 { shown = 1 }
+    let pct_w: u64 = 5
+    let cnt_w: u64 = 8
+    let meta_w: u64 = 16
+    for i in 0..shown {
+        let g = groups[i].clone()
+        // Worst window of the account.
+        let best: f64 = -1.0
+        let wwin = GroupWindow {}
+        for w in g.windows.clone() {
+            let u = w.used ?? 0.0
+            if u > best { best = u; wwin = w.clone() }
+        }
+        let used = if best < 0.0 { 0.0 } else { best }
+        let sev = severity(used)
+        let y = inner.y + i * per
+        let label_w = sub(inner.w, pct_w + cnt_w + 3)
+        let label = clip(g.label.clone(), label_w)
+        let _ = b.write(batatui.rect(inner.x, y, label_w, 1), pad_right(label, label_w), batatui.Style { fg: if used >= 80.0 { text() } else { muted() }, add: if used >= 80.0 { BOLD } else { 0 } })
+        let px = inner.x + label_w + 1
+        let _ = b.write(batatui.rect(px, y, pct_w, 1), pad_left(pct0(used), pct_w), batatui.Style { fg: sev, add: BOLD })
+        let cx = px + pct_w + 1
+        let cnt = countdown(wwin.resetsAt.clone(), now)
+        let _ = b.write(batatui.rect(cx, y, cnt_w, 1), pad_left(clip(cnt, cnt_w), cnt_w), batatui.fg(if used >= 80.0 { sev } else { faint() }))
+
+        // Second line: worst window name, a used meter and the credit / window count.
+        let by = y + 1
+        let win_name = clip(wwin.window.clone(), 12)
+        let _ = b.write(batatui.rect(inner.x + 1, by, 12, 1), pad_right(win_name, 12), batatui.fg(muted()))
+        let disp = wwin.display.clone() ?? ""
+        let meta = disp.clone()
+        if meta.is_empty() {
+            if g.windows.len() > 1 { meta = "${g.windows.len()} windows".clone() }
+            else { meta = "only window".clone() }
+        }
+        meta = clip(meta, meta_w)
+        let mw = min(batatui.width(meta), meta_w)
+        let bx = inner.x + 14
+        let bar_w = sub(inner.w, 14 + mw + 2)
+        if bar_w >= 3 { draw_bar(mut b, bx, by, bar_w, clamp01(used / 100.0), sev) }
+        let _ = b.write(batatui.rect(inner.right() - mw, by, mw, 1), pad_left(meta, mw), batatui.fg(if !disp.is_empty() { amber() } else { faint() }))
+    }
+    if groups.len() > shown && !have_footer {
+        let more = groups.len() - shown
+        let txt = "+$more accounts  ·  open Quotas [3]"
+        let _ = b.write(batatui.rect(inner.x, inner.bottom() - 1, inner.w, 1), clip(txt, inner.w), batatui.fg(faint()))
+    }
+    if have_footer {
+        let rule_y = inner.bottom() - 3
+        rule(mut b, inner.x, rule_y, inner.w, ghost())
+        // Soonest upcoming reset across every window.
+        let next_epoch: i64 = 0
+        let next_group = ""
+        let next_window = ""
+        for g in groups.clone() {
+            for w in g.windows.clone() {
+                let .Some(raw) = w.resetsAt else { continue }
+                let ep = parse_epoch(raw) ?? 0
+                if ep > now && (next_epoch == 0 || ep < next_epoch) {
+                    next_epoch = ep
+                    next_group = g.label.clone()
+                    next_window = w.window.clone()
+                }
+            }
+        }
+        let prefix = if inner.w >= 56 { "NEXT RESET" } else { "NEXT" }
+        let group_room: u64 = if inner.w >= 56 { 22 } else { 15 }
+        let l1 = if next_epoch > 0 {
+            "$prefix  ${countdown_epoch(next_epoch, now)}  ·  ${clip(next_group, group_room)} ${next_window}".clone()
+        } else { "$prefix  no future reset timestamps reported".clone() }
+        let _ = b.write(inner.row(inner.h - 2), clip(l1, inner.w), batatui.fg(muted()))
+        let ex = exhausted_windows(snap.clone())
+        let hi = critical_windows(snap.clone())
+        let l2 = if inner.w >= 54 {
+            "${flat.len()} windows · ${groups.len()} accounts · ${ex} exhausted · ${hi} ≥80% · details [3]".clone()
+        } else {
+            "${flat.len()}w · ${groups.len()}a · ${ex} exhausted · ${hi} ≥80% · [3]".clone()
+        }
+        let _ = b.write(inner.row(inner.h - 1), clip(l2, inner.w), batatui.fg(faint()))
+    }
+}
+
+fn countdown_epoch(epoch: i64, now: i64) -> str {
+    let left = epoch - now
+    if left <= 0 { return "now" }
+    let mins = left / 60
+    if mins < 60 { return "${mins}m" }
+    let hours = mins / 60
+    if hours < 24 { return "${hours}h ${mins % 60}m" }
+    "${hours / 24}d ${hours % 24}h"
+}
+
+// ---------------------------------------------------------------- leaders --
+
+fn draw_model_leaders(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Dashboard) {
+    let usage = snap.usage.clone()
+    let models = models_ranked(usage.clone(), 0)
+    let total_cost = usage.cost
+    let right = ""
+    if area.w >= 52 { right = "by spend" }
+    let inner = panel(mut b, area, "03", "TOP MODELS BY SPEND", violet(), right, false)
+    if inner.w < 16 || inner.h < 2 { return }
+    if models.is_empty() {
+        let _ = b.write(inner.row(0), "No model routes recorded.", batatui.fg(muted()))
+        return
+    }
+    let entries = min(5, min(models.len(), inner.h / 2))
+    let max_cost: f64 = if models.is_empty() { 1.0 } else { max_f64(models[0].cost, 0.000001) }
+    let max_share: f64 = 0.0
+    for i in 0..entries {
+        let share = if total_cost <= 0.0 { 0.0 } else { models[i].cost / max_cost }
+        if share > max_share { max_share = share }
+    }
+    for i in 0..entries {
+        let m = models[i].clone()
+        let y = inner.y + i * 2
+        let prov_col = provider_color(m.provider.clone())
+        let cost_txt = if m.cost <= 0.0 { if m.unpriced > 0 { "unpriced".clone() } else { "—".clone() } } else { money_compact(m.cost) }
+        let cost_w = batatui.width(cost_txt)
+        let rank_txt = pad_zeros(i + 1, 2)
+        let _ = b.write(batatui.rect(inner.x, y, 2, 1), rank_txt, batatui.fg(ghost()))
+        draw_dot(mut b, inner.x + 3, y, prov_col)
+        let name_x = inner.x + 5
+        let room = sub(inner.w, 5 + cost_w + 2)
+        let name_room = min(max(8, room / 2), room)
+        let name = clip(m.name.clone(), name_room)
+        let nw = batatui.width(name)
+        let _ = b.write(batatui.rect(name_x, y, nw, 1), name, batatui.Style { fg: text(), add: BOLD })
+        let sub_x = name_x + nw + 2
+        let sub_w = sub(inner.right(), sub_x + cost_w + 2)
+        if sub_w >= 6 {
+            let _ = b.write(batatui.rect(sub_x, y, sub_w, 1), clip(m.sub.clone(), sub_w), batatui.fg(faint()))
+        }
+        let _ = b.write(batatui.rect(inner.right() - cost_w, y, cost_w, 1), cost_txt, batatui.Style { fg: amber(), add: BOLD })
+
+        let by = y + 1
+        let calls_txt = "${commas(m.calls)} calls"
+        let share_pct = if total_cost <= 0.0 { 0.0 } else { m.cost / total_cost * 100.0 }
+        let meta = "${pct0(share_pct)} share  ·  $calls_txt"
+        if m.errors > 0 { meta = "${meta}  ·  ${commas(m.errors)} err" }
+        let meta_w = min(batatui.width(meta), sub(inner.w, 8))
+        let bar_x = inner.x + 5
+        let bar_w = sub(inner.w, 5 + meta_w + 2)
+        let track_share = if max_cost > 0.0 { m.cost / max_cost } else { 0.0 }
+        draw_bar(mut b, bar_x, by, bar_w, track_share, prov_col)
+        let _ = b.write(batatui.rect(inner.right() - meta_w, by, meta_w, 1), pad_left(clip(meta, meta_w), meta_w), batatui.fg(if m.errors > 0 && pct_errors(m.calls, m.errors) > 20.0 { rose() } else { muted() }))
+    }
+    if entries * 2 < inner.h {
+        let note = "All ${models.len()} routes  ·  full sortable table in Models [2]"
+        let _ = b.write(inner.row(inner.h - 1), clip(note, inner.w), batatui.fg(faint()))
+    }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+fn draw_agent_leaders(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Dashboard) {
+    let _ = d
+    let usage = snap.usage.clone()
+    let agents = agents_ranked(usage.clone())
+    let right = ""
+    if area.w >= 44 { right = "${agents.len()} agents" }
+    let inner = panel(mut b, area, "04", "AGENT LOAD", amber(), right, false)
+    if inner.w < 16 || inner.h == 0 { return }
+    if agents.is_empty() {
+        let _ = b.write(inner.row(0), "No agent attribution recorded.", batatui.fg(muted()))
+        return
+    }
+    let footer_rows: u64 = if inner.h >= 8 { 2 } else { 0 }
+    let rows = min(agents.len(), sub(inner.h, footer_rows))
+    let max_calls: u64 = max(1, agents[0].calls)
+    for i in 0..rows {
+        let a = agents[i].clone()
+        let y = inner.y + i
+        let col = agent_color(a.id.clone())
+        draw_dot(mut b, inner.x, y, col)
+        let cost_txt = if a.cost > 0.0 { money_compact(a.cost) } else { "" }
+        let cost_w: u64 = if inner.w >= 44 { 8 } else { 0 }
+        let calls_txt = human(a.calls)
+        let calls_w: u64 = 6
+        let name_w = std.num.clamp(inner.w / 4, 9, 16)
+        let bar_w = sub(inner.w, 2 + name_w + calls_w + cost_w + (if cost_w > 0 { 3 } else { 1 }))
+        let name = clip(a.id.clone(), name_w)
+        let _ = b.write(batatui.rect(inner.x + 2, y, name_w, 1), pad_right(name, name_w), batatui.fg(text()))
+        let bx = inner.x + 2 + name_w + 1
+        if bar_w >= 3 {
+            draw_bar(mut b, bx, y, bar_w, ratio_u(a.calls, max_calls), col)
+        }
+        let cx = bx + bar_w + 1
+        let _ = b.write(batatui.rect(cx, y, calls_w, 1), pad_left(clip(calls_txt, calls_w), calls_w), batatui.fg(muted()))
+        if cost_w > 0 {
+            let _ = b.write(batatui.rect(inner.right() - cost_w, y, cost_w, 1), pad_left(cost_txt, cost_w), batatui.fg(amber()))
+        }
+    }
+    if footer_rows > 0 && rows > 0 {
+        let top = agents[0].clone()
+        let l1 = "Top agent ${clip(top.id.clone(), 14)}: ${pct0(top.calls.to_f64() / max(1, usage.calls).to_f64() * 100.0)} calls · ${pct0(top.cost / max_f64(usage.cost, 0.000001) * 100.0)} spend"
+        let _ = b.write(inner.row(inner.h - 2), clip(l1, inner.w), batatui.fg(muted()))
+        let l2 = "${agents.len()} agents  ·  ${commas(usage.calls)} calls  ·  ${commas(usage.errors)} errors  ·  ${commas(usage.retried)} retried"
+        let _ = b.write(inner.row(inner.h - 1), clip(l2, inner.w), batatui.fg(faint()))
+    }
+}
+
+// ------------------------------------------------------------- page frame --
+
+fn draw_cards(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Dashboard, h: u64) {
+    let usage = snap.usage.clone()
+    let show_cache = area.w >= 104
+    let metric = d.metric
+    let m_col = metric_color(metric)
+    let spend_spark = spark_values(snap.clone(), 2)
+    let tok_spark = spark_values(snap.clone(), 1)
+    let call_spark = spark_values(snap.clone(), 0)
+    let err_spark = spark_values(snap.clone(), 3)
+    let cache_spark: Vec<u64> = []
+    for p in snap.usage.series { cache_spark.push(p.cache_read) }
+    let err_pct = pct_errors(usage.calls, usage.errors)
+    let err_str = pct1(err_pct)
+    if err_pct >= 0.1 && err_pct < 10.0 { err_str = pct2(err_pct) }
+    let cost_sub = if usage.calls == 0 { "no calls yet".clone() } else if usage.unpriced > 0 { "${commas(usage.unpriced)} unpriced calls".clone() } else { "all calls priced".clone() }
+    let tok_sub = "${human(usage.input)} in · ${human(usage.output)} out"
+    let cache_sub = "hit ${pct0(cache_hit_rate(usage.clone()))} · ${human(usage.cache_read)} read"
+    let cache_val = human(usage.cache_read)
+    let cost_sub_s = "${commas(usage.unpriced)} unpriced".clone()
+    let tok_sub_s = "in ${human(usage.input)}".clone()
+    let calls_sub_s = "${commas(usage.errors)} err".clone()
+    let err_sub_s = "of ${commas(usage.calls)}".clone()
+    if area.w < 72 {
+        let gap: u64 = 1
+        let cw = (sub(area.w, gap * 2)) / 3
+        let rem = sub(area.w, cw * 3 + gap * 2)
+        let x = area.x
+        kpi_card(mut b, batatui.rect(x, area.y, cw, h), "SPEND", money(usage.cost), if usage.unpriced > 0 { cost_sub_s.clone() } else { "priced".clone() }, "$", amber(), spend_spark.clone())
+        kpi_card(mut b, batatui.rect(x + cw + gap, area.y, cw, h), "TOKENS", human(tokens_total(usage.clone())), tok_sub_s.clone(), "◆", violet(), tok_spark.clone())
+        kpi_card(mut b, batatui.rect(x + (cw + gap) * 2, area.y, cw + rem, h), "ERROR RATE", err_str.clone(), err_sub_s.clone(), "!", if err_pct >= 10.0 { rose() } else if err_pct >= 2.0 { amber() } else { accent() }, err_spark.clone())
+        return
+    }
+    if show_cache {
+        let gap: u64 = 1
+        let cw = (sub(area.w, gap * 4)) / 5
+        let widths = [cw, cw, cw, cw, cw]
+        let x = area.x
+        let rem = sub(area.w, cw * 5 + gap * 4)
+        for i in 0..5 {
+            let w = widths[i] + if i == 4 { rem } else { 0 }
+            let r = batatui.rect(x, area.y, w, h)
+            match i {
+                0 => kpi_card(mut b, r, "SPEND", money(usage.cost), cost_sub, "$", amber(), spend_spark.clone())
+                1 => kpi_card(mut b, r, "TOKENS", human(tokens_total(usage.clone())), tok_sub, "◆", violet(), tok_spark.clone())
+                2 => kpi_card(mut b, r, "CALLS", commas(usage.calls), calls_sub_s.clone(), "↗", m_col, call_spark.clone())
+                _ => {}
+            }
+            if i == 3 {
+                kpi_card(mut b, r, "ERROR RATE", err_str.clone(), err_sub_s.clone(), "!", if err_pct >= 10.0 { rose() } else if err_pct >= 2.0 { amber() } else { accent() }, err_spark.clone())
+            }
+            if i == 4 {
+                kpi_card(mut b, r, "CACHE READ", cache_val.clone(), cache_sub.clone(), "▤", sky(), cache_spark.clone())
+            }
+            x += w + gap
+        }
+    } else {
+        let gap: u64 = 1
+        let cw = (sub(area.w, gap * 3)) / 4
+        let rem = sub(area.w, cw * 4 + gap * 3)
+        let x = area.x
+        for i in 0..4 {
+            let w = cw + if i == 3 { rem } else { 0 }
+            let r = batatui.rect(x, area.y, w, h)
+            match i {
+                0 => kpi_card(mut b, r, "SPEND", money(usage.cost), if usage.unpriced > 0 { cost_sub_s.clone() } else { cost_sub.clone() }, "$", amber(), spend_spark.clone())
+                1 => kpi_card(mut b, r, "TOKENS", human(tokens_total(usage.clone())), tok_sub_s.clone(), "◆", violet(), tok_spark.clone())
+                2 => kpi_card(mut b, r, "CALLS", commas(usage.calls), calls_sub_s.clone(), "↗", m_col, call_spark.clone())
+                _ => {
+                    kpi_card(mut b, r, "ERROR RATE", err_str.clone(), err_sub_s.clone(), "!", if err_pct >= 10.0 { rose() } else if err_pct >= 2.0 { amber() } else { accent() }, err_spark.clone())
+                }
+            }
+            x += w + gap
+        }
+    }
+}
+
+pub fn draw_overview(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    if area.w < 20 || area.h < 6 { return }
+    let snap = d.snapshot()
+    let w = area.w
+    let h = area.h
+
+    // Very short terminals: four cards and the pulse chart, nothing else.
+    if h < 24 {
+        let show_rail = h >= 19
+        if show_rail { draw_attention(mut b, batatui.rect(area.x, area.y, w, 1), snap.clone()) }
+        let cards_h: u64 = if h >= 18 { 5 } else { 4 }
+        let cards_y = area.y + if show_rail { 2 } else { 0 }
+        draw_cards(mut b, batatui.rect(area.x, cards_y, w, cards_h), snap.clone(), d, cards_h)
+        let hero_y = cards_y + cards_h + 1
+        let hero_h = sub(sub(area.bottom(), hero_y), 0)
+        if hero_h >= 4 {
+            if w >= 104 {
+                let lw = w * 57 / 100
+                draw_pulse(mut b, batatui.rect(area.x, hero_y, lw, hero_h), snap.clone(), d, now)
+                draw_runway(mut b, batatui.rect(area.x + lw + 1, hero_y, sub(sub(w, lw), 1), hero_h), snap.clone(), now, d)
+            } else {
+                draw_pulse(mut b, batatui.rect(area.x, hero_y, w, hero_h), snap.clone(), d, now)
+            }
+        }
+        return
+    }
+
+    let cards_h: u64 = 5
+    let has_bottom = h >= 28 && w >= 92
+    let rail_h: u64 = 1
+
+    // Vertical rhythm: rail / cards / hero / leaders.
+    let bottom_h: u64 = if !has_bottom { 0 } else if h >= 39 { 11 } else if h >= 33 { 9 } else { 7 }
+    let used_h = rail_h + 1 + cards_h + 1
+    if has_bottom { used_h += 1 + bottom_h }
+    let hero_h = sub(h, used_h)
+    if hero_h < 6 {
+        // Not enough room for the leaders; give their rows to the hero.
+        hero_h += bottom_h + 1
+        used_h = rail_h + 1 + cards_h + 1
+    }
+
+    let rail_r = batatui.rect(area.x, area.y, w, rail_h)
+    draw_attention(mut b, rail_r, snap.clone())
+
+    let cards_y = area.y + rail_h + 1
+    draw_cards(mut b, batatui.rect(area.x, cards_y, w, cards_h), snap.clone(), d, cards_h)
+
+    let hero_y = cards_y + cards_h + 1
+    if w >= 104 {
+        let lw = w * 57 / 100
+        draw_pulse(mut b, batatui.rect(area.x, hero_y, lw, hero_h), snap.clone(), d, now)
+        draw_runway(mut b, batatui.rect(area.x + lw + 1, hero_y, sub(sub(w, lw), 1), hero_h), snap.clone(), now, d)
+    } else {
+        // Stacked hero for narrower terminals.
+        let pulse_h = max(7, hero_h * 56 / 100)
+        draw_pulse(mut b, batatui.rect(area.x, hero_y, w, pulse_h), snap.clone(), d, now)
+        let rest = sub(hero_h, pulse_h + 1)
+        if rest >= 4 {
+            draw_runway(mut b, batatui.rect(area.x, hero_y + pulse_h + 1, w, rest), snap.clone(), now, d)
+        }
+    }
+
+    if has_bottom && sub(hero_y + hero_h + 1, cards_y) + bottom_h <= h {
+        let by = hero_y + hero_h + 1
+        if by + bottom_h <= area.bottom() {
+            if w >= 104 {
+                let lw = w * 57 / 100
+                draw_model_leaders(mut b, batatui.rect(area.x, by, lw, bottom_h), snap.clone(), d)
+                draw_agent_leaders(mut b, batatui.rect(area.x + lw + 1, by, sub(sub(w, lw), 1), bottom_h), snap.clone(), d)
+            } else {
+                draw_model_leaders(mut b, batatui.rect(area.x, by, w, bottom_h), snap.clone(), d)
+            }
+        }
+    }
+}

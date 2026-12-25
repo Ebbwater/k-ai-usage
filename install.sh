@@ -1,0 +1,266 @@
+#!/bin/sh
+# KAIUSAGE installer: copies the runtime tree to a prefix, links the command,
+# writes a connection profile, and optionally pins a Herdr pane / runs doctor.
+set -eu
+
+PREFIX=${KAIUSAGE_INSTALL_PREFIX:-$HOME/.local/kaiusage}
+BIN_DIR=${KAIUSAGE_BIN_DIR:-$HOME/.local/bin}
+CONFIG=${KAIUSAGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/kaiusage/kaiusage.env}
+MODE=${KAIUSAGE_MODE:-ssh}
+TARGET=${KAIUSAGE_SSH_TARGET:-kaiusage-tracker}
+LABEL=${KAIUSAGE_SOURCE_LABEL:-ai-usage-host}
+REMOTE_BIN=${KAIUSAGE_REMOTE_BIN:-aiusage}
+REMOTE_COMMAND=${KAIUSAGE_REMOTE_COMMAND:-}
+LOCAL_BIN=${KAIUSAGE_LOCAL_BIN:-~/.local/bin/aiusage}
+REBUILD=0
+FORCE=0
+FORCE_CONFIG=0
+NO_LINK=0
+HERDR_PIN=0
+DOCTOR=0
+UNINSTALL=0
+PURGE_CONFIG=0
+
+usage() {
+  cat <<'EOF'
+Usage: install.sh [options]
+
+  --prefix DIR          Install tree (default: ~/.local/kaiusage)
+  --bin-dir DIR         Command link directory (default: ~/.local/bin)
+  --config FILE         Profile file (default: ~/.config/kaiusage/kaiusage.env)
+  --mode ssh|local|fixture|offline
+                        Connection mode to write (default: ssh)
+  --host TARGET         SSH alias or user@host (ssh mode)
+  --label LABEL         Display label for the tracker host
+  --remote-bin BIN      aiusage command/path on the tracker host (default: aiusage)
+  --remote-command CMD  Restricted forced-command wrapper on the tracker host
+  --local-bin BIN       Local aiusage path (local mode)
+  --repo OWNER/REPO     GitHub repo for the one-line bootstrap (default: $KAIUSAGE_REPO or kylernunan/k-ai-usage)
+  --version TAG         Release tag for the bootstrap tarball (default: $KAIUSAGE_VERSION or v1.0.1; or latest)
+  --rebuild             Run make build first (requires Blood + Clang)
+  --force               Replace an existing non-symlink command path
+  --force-config        Overwrite an existing profile file
+  --no-link             Do not link BIN_DIR/kaiusage
+  --herdr-pin           After installing, pin/focus a Herdr KAIUSAGE pane
+  --doctor              After installing, run kaiusage doctor
+  --uninstall           Remove the install tree and command link
+  --purge-config        With --uninstall, also remove the profile file
+  -h, --help            Show this help
+
+Examples:
+  ./install.sh --host user@tracker-host --label my-tracker --herdr-pin
+  ./install.sh --mode local --doctor
+  ./install.sh --mode fixture --doctor
+EOF
+}
+
+die() { echo "install: $*" >&2; exit 2; }
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# --- Remote bootstrap -------------------------------------------------------
+# When this script is piped in (`curl ... | sh`), there is no surrounding
+# checkout. Detect that, download the release tarball, and re-run the real
+# installer from the extracted tree with the original arguments.
+REPO=${KAIUSAGE_REPO:-kylernunan/k-ai-usage}
+RELEASE_TAG=${KAIUSAGE_VERSION:-v1.0.1}
+
+bootstrap_from_release() {
+  command -v curl >/dev/null 2>&1 || die "curl is required for the one-line install (or clone the repo and run ./install.sh)"
+  _os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  _arch=$(uname -m)
+  case $_arch in x86_64|amd64) _arch=x86_64 ;; aarch64|arm64) _arch=arm64 ;; esac
+  _asset="kaiusage-${RELEASE_TAG#v}-$_os-$_arch.tar.gz"
+  _token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
+  _tmp=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$_tmp'" EXIT INT TERM
+
+  _curl() {
+    if [ -n "$_token" ]; then curl -fsSL -H "Authorization: Bearer $_token" "$@"; else curl -fsSL "$@"; fi
+  }
+
+  # Candidate tarball URLs, tried in order. The Ebbwater site mirror comes
+  # first so the short curl URL works without any GitHub credentials; the
+  # GitHub release is the fallback (and the only option for private forks).
+  _candidates=""
+  if [ -n "${KAIUSAGE_TARBALL_URL:-}" ]; then
+    _candidates=$KAIUSAGE_TARBALL_URL
+  else
+    _candidates="https://www.ebbwater.net/tools/kaiusage/$_asset"
+    if [ "$RELEASE_TAG" = latest ]; then
+      if _curl "https://api.github.com/repos/$REPO/releases/latest" -o "$_tmp/release.json"; then
+        _latest=$(grep -o "https://[^\" ]*$_asset" "$_tmp/release.json" | head -n 1)
+        if [ -n "$_latest" ]; then _candidates="$_candidates $_latest"; fi
+      fi
+    else
+      _candidates="$_candidates https://github.com/$REPO/releases/download/$RELEASE_TAG/$_asset"
+    fi
+  fi
+
+  _url=""
+  for _try in $_candidates; do
+    echo "install: trying $_try" >&2
+    if _curl "$_try" -o "$_tmp/pkg.tar.gz" 2>/dev/null; then _url=$_try; break; fi
+  done
+  [ -n "$_url" ] || die "could not download $_asset (tried: $_candidates)"
+
+  if _curl "$_url.sha256" -o "$_tmp/pkg.tar.gz.sha256" 2>/dev/null; then
+    _want=$(awk '{print $1}' "$_tmp/pkg.tar.gz.sha256")
+    if command -v sha256sum >/dev/null 2>&1 && [ -n "$_want" ]; then
+      _got=$(sha256sum "$_tmp/pkg.tar.gz" | awk '{print $1}')
+      [ "$_got" = "$_want" ] || die "checksum mismatch for $_asset"
+      echo "install: checksum ok" >&2
+    fi
+  fi
+
+  mkdir -p "$_tmp/src"
+  tar -xzf "$_tmp/pkg.tar.gz" -C "$_tmp/src" || die "could not extract $_asset"
+  _dir=$(find "$_tmp/src" -maxdepth 1 -type d -name 'kaiusage-*' | head -n 1)
+  [ -n "$_dir" ] && [ -f "$_dir/install.sh" ] || die "unexpected tarball layout in $_asset"
+  KAIUSAGE_BOOTSTRAPPED=1 sh "$_dir/install.sh" "$@"
+}
+
+if [ "${KAIUSAGE_BOOTSTRAPPED:-}" != 1 ]; then
+  _skip=0
+  for _a in "$@"; do
+    case $_a in --uninstall|-h|--help) _skip=1 ;; esac
+  done
+  if [ "$_skip" -eq 0 ]; then
+    _src=$0
+    while [ -h "$_src" ]; do
+      _d=$(CDPATH= cd -- "$(dirname -- "$_src")" && pwd)
+      _t=$(readlink "$_src")
+      case $_t in /*) _src=$_t ;; *) _src=$_d/$_t ;; esac
+    done
+    _root=$(CDPATH= cd -- "$(dirname -- "$_src")" && pwd)
+    if [ ! -x "$_root/bin/kaiusage" ] || [ ! -f "$_root/scripts/live_snapshot.py" ]; then
+      bootstrap_from_release "$@"
+      exit $?
+    fi
+  fi
+fi
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --prefix) PREFIX=$2; shift 2 ;;
+    --bin-dir) BIN_DIR=$2; shift 2 ;;
+    --config) CONFIG=$2; shift 2 ;;
+    --mode) MODE=$2; shift 2 ;;
+    --host|--ssh-target) TARGET=$2; shift 2 ;;
+    --label|--source-label) LABEL=$2; shift 2 ;;
+    --remote-bin) REMOTE_BIN=$2; shift 2 ;;
+    --remote-command) REMOTE_COMMAND=$2; shift 2 ;;
+    --local-bin) LOCAL_BIN=$2; shift 2 ;;
+    --repo) REPO=$2; shift 2 ;;
+    --version) RELEASE_TAG=$2; shift 2 ;;
+    --rebuild) REBUILD=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --force-config) FORCE_CONFIG=1; shift ;;
+    --no-link) NO_LINK=1; shift ;;
+    --herdr-pin) HERDR_PIN=1; shift ;;
+    --doctor) DOCTOR=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge-config) PURGE_CONFIG=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+SOURCE=$0
+while [ -h "$SOURCE" ]; do
+  DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+  TARGET_PATH=$(readlink "$SOURCE")
+  case $TARGET_PATH in
+    /*) SOURCE=$TARGET_PATH ;;
+    *) SOURCE=$DIR/$TARGET_PATH ;;
+  esac
+done
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+
+case $PREFIX in '~/'*) PREFIX=$HOME/${PREFIX#'~/'} ;; esac
+case $BIN_DIR in '~/'*) BIN_DIR=$HOME/${BIN_DIR#'~/'} ;; esac
+case $CONFIG in '~/'*) CONFIG=$HOME/${CONFIG#'~/'} ;; esac
+
+LINK=$BIN_DIR/kaiusage
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  if [ -L "$LINK" ]; then rm -f "$LINK"; echo "removed: $LINK"; fi
+  if [ -d "$PREFIX" ]; then rm -rf "$PREFIX"; echo "removed: $PREFIX"; fi
+  if [ "$PURGE_CONFIG" -eq 1 ] && [ -f "$CONFIG" ]; then rm -f "$CONFIG"; echo "removed: $CONFIG"; fi
+  exit 0
+fi
+
+case $MODE in ssh|local|fixture|offline) ;; *) die "--mode must be ssh, local, fixture, or offline" ;; esac
+
+if [ "$REBUILD" -eq 1 ] || [ ! -x "$ROOT/bin/kaiusage" ]; then
+  command -v make >/dev/null 2>&1 || die "make is required to build; install GNU Make or use a tree with bin/kaiusage"
+  (cd "$ROOT" && make build)
+fi
+[ -x "$ROOT/bin/kaiusage" ] || die "built binary missing at $ROOT/bin/kaiusage (run ./install.sh --rebuild)"
+[ -f "$ROOT/scripts/live_snapshot.py" ] || die "runtime helper missing at $ROOT/scripts/live_snapshot.py"
+
+mkdir -p "$PREFIX/bin" "$PREFIX/scripts" "$PREFIX/integrations/herdr" "$PREFIX/config" "$PREFIX/data" "$(dirname "$CONFIG")"
+cp "$ROOT/bin/kaiusage" "$PREFIX/bin/kaiusage"
+cp "$ROOT/kaiusage" "$PREFIX/kaiusage"
+cp "$ROOT/scripts/live_snapshot.py" "$PREFIX/scripts/live_snapshot.py"
+cp "$ROOT/scripts/kaiusage-source" "$PREFIX/scripts/kaiusage-source"
+cp "$ROOT/scripts/install-source-host.sh" "$PREFIX/scripts/install-source-host.sh"
+cp "$ROOT/config/kaiusage.env.example" "$PREFIX/config/kaiusage.env.example"
+cp "$ROOT/data/"*.json "$PREFIX/data/"
+cp "$ROOT/integrations/herdr/ensure_pane.py" "$PREFIX/integrations/herdr/ensure_pane.py"
+cp "$ROOT/integrations/herdr/herdr-plugin.toml" "$PREFIX/integrations/herdr/herdr-plugin.toml"
+cp "$ROOT/integrations/herdr/run-kaiusage.sh" "$PREFIX/integrations/herdr/run-kaiusage.sh"
+cp "$ROOT/docs/CONNECTING.md" "$PREFIX/CONNECTING.md" 2>/dev/null || true
+cp "$ROOT/README.md" "$PREFIX/README.md" 2>/dev/null || true
+chmod +x "$PREFIX/kaiusage" "$PREFIX/bin/kaiusage" "$PREFIX/scripts/live_snapshot.py" \
+  "$PREFIX/scripts/kaiusage-source" "$PREFIX/scripts/install-source-host.sh" \
+  "$PREFIX/integrations/herdr/ensure_pane.py" "$PREFIX/integrations/herdr/run-kaiusage.sh"
+
+if [ -e "$CONFIG" ] && [ "$FORCE_CONFIG" -eq 0 ]; then
+  echo "profile kept: $CONFIG"
+else
+  {
+    printf '# KAIUSAGE connection profile (written by install.sh)\n'
+    printf 'KAIUSAGE_MODE=%s\n' "$(shell_quote "$MODE")"
+    printf 'KAIUSAGE_SOURCE_LABEL=%s\n' "$(shell_quote "$LABEL")"
+    if [ "$MODE" = ssh ]; then
+      printf 'KAIUSAGE_SSH_TARGET=%s\n' "$(shell_quote "$TARGET")"
+      if [ -n "$REMOTE_COMMAND" ]; then
+        printf 'KAIUSAGE_REMOTE_COMMAND=%s\n' "$(shell_quote "$REMOTE_COMMAND")"
+      else
+        printf 'KAIUSAGE_REMOTE_BIN=%s\n' "$(shell_quote "$REMOTE_BIN")"
+      fi
+    elif [ "$MODE" = local ]; then
+      printf 'KAIUSAGE_LOCAL_BIN=%s\n' "$(shell_quote "$LOCAL_BIN")"
+    elif [ "$MODE" = fixture ]; then
+      printf 'KAIUSAGE_FIXTURE_DIR=%s\n' "$(shell_quote "$PREFIX/data")"
+    fi
+  } > "$CONFIG"
+  chmod 600 "$CONFIG"
+  echo "profile written: $CONFIG"
+fi
+
+if [ "$NO_LINK" -eq 0 ]; then
+  mkdir -p "$BIN_DIR"
+  if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
+    if [ "$FORCE" -eq 1 ]; then
+      mv "$LINK" "$LINK.bak.$(date +%Y%m%d%H%M%S)"
+    else
+      die "refusing to replace non-symlink $LINK (use --force to back it up and replace)"
+    fi
+  fi
+  ln -sfn "$PREFIX/kaiusage" "$LINK"
+  echo "linked: $LINK -> $PREFIX/kaiusage"
+fi
+
+echo "installed: $PREFIX"
+echo "run:       $PREFIX/kaiusage"
+
+if [ "$HERDR_PIN" -eq 1 ]; then
+  KAIUSAGE_HOME=$PREFIX python3 "$PREFIX/integrations/herdr/ensure_pane.py" --focus --verbose
+fi
+if [ "$DOCTOR" -eq 1 ]; then
+  KAIUSAGE_CONFIG=$CONFIG "$PREFIX/kaiusage" doctor
+fi
