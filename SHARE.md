@@ -15,16 +15,14 @@ Status: kit prepared, nothing posted yet. One decision remains (step 1).
 
 ## Before posting (checklist)
 
-1. **Decide visibility.** The repo is currently private. The tip snapshot
-   is sanitized as of v1.0.1 (`python3 tools/sanitize_snapshot.py` →
-   `demo-data/`, swapped into `data/`, regenerated, rebuilt; `grep -i <owner-name>
-   data/` is empty at the tip, and the Ebbwater mirror + release assets are
-   the sanitized v1.0.1 builds). **But git history before v1.0.1 still
-   contains the real snapshot.** Before flipping public, rewrite history
-   (orphan commit from the sanitized tip) or create a fresh public repo
-   from the sanitized tree — do not just flip visibility.
-   - flip public only after the history rewrite:
-     `gh repo edit Ebbwater/k-ai-usage --visibility public --accept-visibility-change-concepts`
+1. **Decide visibility.** The repo is currently private, with sanitized
+   single-commit history (orphan rewrite from the v1.0.1 sanitized tip;
+   verified clean by cloning fresh and grepping every reachable blob).
+   The v1.0.1 release assets and the Ebbwater mirror are rebuilt from that
+   tree. To flip public:
+   `gh repo edit Ebbwater/k-ai-usage --visibility public --accept-visibility-change-concepts`
+   (Note: pre-rewrite objects may remain server-side as dangling commits
+   for a while; the reachable history is clean.)
 2. Tag/release `v1.0.0` already exists; re-run `make dist` if the tree changed.
 3. Demo asset: `docs/demo.gif` (5 frames from the real screenshots,
    `python3 tools/make_gif.py` to regenerate).
