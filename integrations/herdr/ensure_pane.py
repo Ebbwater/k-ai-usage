@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERDR = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr") or "herdr"
 LABEL = os.environ.get("KAIUSAGE_HERDR_LABEL", "KAIUSAGE")
-PANE_LABEL = "KAIUSAGE · k-server AI usage"
+PANE_LABEL = "KAIUSAGE · AI usage tracker"
 SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh"}
 MARKERS = ("kaiusage", "live_snapshot.py", "run-kaiusage.sh")
 

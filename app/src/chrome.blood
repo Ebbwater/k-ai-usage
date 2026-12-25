@@ -84,7 +84,7 @@ pub fn draw_header(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now:
     }
 
     // Tabs.
-    let tx = if wide { x0 + 26 } else { x0 + 9 }
+    let tx = if wide { x0 + 31 } else { x0 + 9 }
     if tx + 34 < rx - 1 {
         let labels_full = ["1 OVERVIEW", "2 MODELS", "3 QUOTAS", "4 AGENTS"]
         let labels_short = ["OVERVIEW", "MODELS", "QUOTAS", "AGENTS"]
@@ -183,7 +183,7 @@ fn help_lines(d: Dashboard) -> Vec<batatui.Line> {
     lines.push(batatui.rich([batatui.span("  C", key_style), batatui.span("               Cycle chart metric (Overview): Calls → Tokens → Spend → Errors", body_style)]))
     lines.push(batatui.rich([batatui.span("  S", key_style), batatui.span("               Cycle model sort (Models): Spend → Calls → Tokens → Errors", body_style)]))
     lines.push(batatui.rich([batatui.span("  J K / ↑ ↓", key_style), batatui.span("       Move selection · G / g jumps to end / start", body_style)]))
-    lines.push(batatui.rich([batatui.span("  R", key_style), batatui.span("               Refresh live snapshot from k-server", body_style)]))
+    lines.push(batatui.rich([batatui.span("  R", key_style), batatui.span("               Refresh live snapshot from your tracker host", body_style)]))
     lines.push(batatui.rich([batatui.span("  ?", key_style), batatui.span("               Toggle this help", body_style)]))
     lines.push(batatui.rich([batatui.span("  Q / ESC", key_style), batatui.span("         Quit (Esc closes this dialog first)", body_style)]))
     lines.push(batatui.line(""))
@@ -197,7 +197,7 @@ fn help_lines(d: Dashboard) -> Vec<batatui.Line> {
     lines.push(batatui.rich([batatui.span("  Agents", key_style), batatui.span("    Derived efficiency metrics, agent load and the account ledger.", body_style)]))
     lines.push(batatui.line(""))
     lines.push(batatui.rich([batatui.span("DATA", head_style)]))
-    lines.push(batatui.rich([batatui.span("  Source", key_style), batatui.span("    aiusage --json on k-server (magpie gateway, read-only)", body_style)]))
+    lines.push(batatui.rich([batatui.span("  Source", key_style), batatui.span("    aiusage --json on your tracker host (magpie gateway, read-only)", body_style)]))
     lines.push(batatui.rich([batatui.span("  Snapshot", key_style), batatui.span("  bundled ${d.captured_at}; press R to refresh over SSH", body_style)]))
     lines.push(batatui.rich([batatui.span("  Cost", key_style), batatui.span("      Gateway-priced; unpriced calls are excluded from spend and counted", body_style)]))
     lines.push(batatui.rich([batatui.span("  Time", key_style), batatui.span("      All reset instants and clock stamps are UTC", body_style)]))

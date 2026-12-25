@@ -22,7 +22,7 @@ pub struct Dashboard {
     pub status_kind: u64 = 0
     pub captured_at: str = ""
     pub captured_epoch: i64 = 0
-    pub source_host: str = "k-server"
+    pub source_host: str = "tracker-host"
     pub heartbeat: u64 = 0
 }
 
@@ -104,7 +104,7 @@ pub fn Dashboard.select_period(mut d: Dashboard, period: u64) {
 /// Merge a verified live payload over the bundled snapshots.
 pub fn Dashboard.apply_live(mut d: Dashboard, payload: LivePayload) {
     d.periods = payload.periods.clone()
-    d.source_host = if payload.source_host.is_empty() { "k-server".clone() } else { payload.source_host.clone() }
+    d.source_host = if payload.source_host.is_empty() { "tracker-host".clone() } else { payload.source_host.clone() }
     d.captured_at = payload.captured_at.clone()
     d.captured_epoch = parse_epoch(payload.captured_at) ?? 0
     d.live = true

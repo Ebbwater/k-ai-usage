@@ -51,7 +51,7 @@ Status: repo public (sanitized single-commit history), Batatui gallery PR open (
 Add under "Dashboards and data":
 
 ```markdown
-| [kaiusage](https://github.com/Ebbwater/k-ai-usage) | k-server AI usage dashboard: spend pulse, quota runways, model routes, agent economics. `R` refreshes live over SSH. |
+| [kaiusage](https://github.com/Ebbwater/k-ai-usage) | AI usage dashboard for any aiusage tracker host: spend pulse, quota runways, model routes, agent economics. `R` refreshes live over SSH. |
 ```
 
 Attach `docs/demo.gif`. Batatui's `CONTRIBUTING.md` welcomes app additions;

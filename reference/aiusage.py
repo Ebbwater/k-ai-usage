@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""aiusage — standalone AI usage + quota board for k-server.
+"""aiusage — standalone AI usage + quota board for a tracker host.
 
 Reads the live magpie gateway over HTTP and prints one compact panel: today's
 tokens / calls / cost, the busiest agents and models, and every subscription

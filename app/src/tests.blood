@@ -296,7 +296,7 @@ test "live payload decoding rejects garbage and applies valid frames" {
     assert bad is .None
     let err = std.json.decode<FrameError>("{\"error\":\"ssh timed out\"}") ?? FrameError {}
     assert err.error == "ssh timed out"
-    let payload = "{\"captured_at\":\"2026-12-25T08:00:00Z\",\"source_host\":\"k-server\",\"periods\":{\"today\":{},\"week\":{},\"month\":{},\"all\":{}}}"
+    let payload = "{\"captured_at\":\"2026-12-25T08:00:00Z\",\"source_host\":\"tracker-host\",\"periods\":{\"today\":{},\"week\":{},\"month\":{},\"all\":{}}}"
     let ok = decode_live(payload)
     assert ok is .Some
     // An error frame has no "periods" member, so it must never decode as a live payload.

@@ -36,7 +36,7 @@ Usage: install.sh [options]
   --remote-command CMD  Restricted forced-command wrapper on the tracker host
   --local-bin BIN       Local aiusage path (local mode)
   --repo OWNER/REPO     GitHub repo for the one-line bootstrap (default: $KAIUSAGE_REPO or kylernunan/k-ai-usage)
-  --version TAG         Release tag for the bootstrap tarball (default: $KAIUSAGE_VERSION or v1.0.1; or latest)
+  --version TAG         Release tag for the bootstrap tarball (default: $KAIUSAGE_VERSION or v1.0.2; or latest)
   --rebuild             Run make build first (requires Blood + Clang)
   --force               Replace an existing non-symlink command path
   --force-config        Overwrite an existing profile file
@@ -64,7 +64,7 @@ shell_quote() {
 # checkout. Detect that, download the release tarball, and re-run the real
 # installer from the extracted tree with the original arguments.
 REPO=${KAIUSAGE_REPO:-kylernunan/k-ai-usage}
-RELEASE_TAG=${KAIUSAGE_VERSION:-v1.0.1}
+RELEASE_TAG=${KAIUSAGE_VERSION:-v1.0.2}
 
 bootstrap_from_release() {
   command -v curl >/dev/null 2>&1 || die "curl is required for the one-line install (or clone the repo and run ./install.sh)"

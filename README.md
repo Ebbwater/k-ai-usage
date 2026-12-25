@@ -1,8 +1,8 @@
-# KAIUSAGE — k-server AI usage, as a Batatui dashboard
+# KAIUSAGE — AI usage dashboard (Blood + Batatui)
 
-A frontier-grade terminal dashboard for the AI usage tracker running on **k-server** (`~/.local/bin/aiusage`), built with [Batatui](https://github.com/orhun/batatui) and [Blood](https://github.com/anomalyco/blood).
+A frontier-grade terminal dashboard for any host running an `aiusage`-compatible tracker (the `--json` rollup command used here), built with [Batatui](https://github.com/orhun/batatui) and [Blood](https://github.com/anomalyco/blood). Point it at your own tracker — over SSH, locally, or offline — in about a minute (see [docs/CONNECTING.md](docs/CONNECTING.md)).
 
-It turns the tracker's `--json` rollups into an interactive, responsive four-view command center: spend and token pulse charts, sortable model routes with a selected-route dossier, worst-first subscription quotas with reset runways, and agent/account economics. The binary ships with a bundled snapshot and can refresh all four periods live from k-server over one SSH connection with `R`.
+It turns the tracker's `--json` rollups into an interactive, responsive four-view command center: spend and token pulse charts, sortable model routes with a selected-route dossier, worst-first subscription quotas with reset runways, and agent/account economics. The binary ships with a bundled snapshot and can refresh all four periods live from your tracker host over one SSH connection with `R`.
 
 ![KAIUSAGE Overview](docs/screenshots/overview.png)
 
@@ -26,7 +26,7 @@ checkout also works and reads the same profile. Full connection guide —
 ordinary SSH, restricted keys, local/fixture modes, and the Herdr pin —
 lives in **[docs/CONNECTING.md](docs/CONNECTING.md)**.
 
-The bundled snapshot in `data/` was captured from k-server at **2026-12-25T08:07:58Z** (`aiusage --json` for `today`, `7d`, `30d`, `all`). At that moment k-server's local day had just rolled over, so the bundled `today` rollup is honestly empty; `30d` is the opening view and the live refresh pulls the current numbers. If you are reading this later, press `R` or run `make refresh` (it fetches fresh data and rebuilds the binary).
+The bundled snapshot in `data/` was captured from a tracker host at **2026-12-25T08:07:58Z** (`aiusage --json` for `today`, `7d`, `30d`, `all`; account labels anonymized). At that moment the tracker's local day had just rolled over, so the bundled `today` rollup is honestly empty; `30d` is the opening view and the live refresh pulls the current numbers. If you are reading this later, press `R` or run `make refresh` (it fetches fresh data and rebuilds the binary).
 
 ## What is in it
 
@@ -66,7 +66,7 @@ Supported from **160×44** down to **60×20** (recommended 120×36+). Every view
 | `S` | Models: cycle sort Spend → Calls → Tokens → Errors |
 | `J` / `K` or `↓` / `↑` | Move selection (Models routes, Agents, Quotas scroll) |
 | `G` / `g` | Last / first row |
-| `R` | Refresh all four rollups live from k-server |
+| `R` | Refresh all four rollups live from your tracker host |
 | `?` | Toggle help; `J`/`K` scroll it, `Esc` closes it |
 | `Q` / `Esc` / `Ctrl-C` | Quit (Esc closes the help dialog first) |
 
@@ -108,7 +108,7 @@ Environment variables and CLI flags override the file. See
 ## How the data gets here
 
 ```text
-k-server                                      this repo / your terminal
+tracker host                                this repo / your terminal
 ─────────────────────────────────────────     ──────────────────────────────────────────────
 ~/.local/bin/aiusage --json --period P        scripts/live_snapshot.py --serve
   ├── today (hourly)                            ├── one SSH connection
@@ -126,11 +126,11 @@ data/{today,week,month,all}.json  ──► tools/gen_snapshot.py ──► app/
                                                 └── headless: TestBackend renders a frame and prints plain/cells
 ```
 
-- **Source of truth:** the existing `aiusage` tracker on k-server. KAIUSAGE does not read secrets or talk to the gateway directly; it calls the same read-only `--json` command the tracker uses.
+- **Source of truth:** your existing `aiusage` tracker host. KAIUSAGE does not read secrets or talk to the gateway directly; it calls the same read-only `--json` command the tracker uses.
 - **Live protocol:** the helper stays alive on stdin/stdout. It emits a framed payload immediately, then refetches whenever the TUI writes `refresh\n`. A fetch failure is emitted as an error frame, so the TUI shows the exact error and returns to its previous badge state instead of spinning.
-- **Fetch speed:** the four period reads run concurrently inside one SSH invocation. A measured first frame after the parallelization took **1.67 s** (previously 6–15 s sequential). A slow or missing k-server never blocks startup: the bundled snapshot paints immediately and the live frame replaces it when it arrives.
+- **Fetch speed:** the four period reads run concurrently inside one SSH invocation. A measured first frame after the parallelization took **1.67 s** (previously 6–15 s sequential). A slow or missing tracker host never blocks startup: the bundled snapshot paints immediately and the live frame replaces it when it arrives.
 - **Freshness:** the header badge separates `● SNAPSHOT` (bundled), `● LIVE` (helper frame applied), and `● OFFLINE`/error states. Footer shows the capture time in UTC.
-- **Midnight edge case:** k-server is in Pacific time while stamps are displayed in UTC; when the local day rolls over, `today` can legitimately be zero. The UI renders explicit zero states (“No activity recorded in this series.”) rather than disappearing panels.
+- **Midnight edge case:** stamps are displayed in UTC regardless of the tracker host's timezone; when the tracker's local day rolls over, `today` can legitimately be zero. The UI renders explicit zero states (“No activity recorded in this series.”) rather than disappearing panels.
 
 ## Architecture
 
@@ -157,7 +157,7 @@ app/
     tests.blood            48 Blood tests (data, math, keys, rankings, render matrix, live decode)
 data/                      today.json, week.json, month.json, all.json, meta.json
 docs/screenshots/          README renders generated from the real binary
-reference/                 original k-server aiusage.py + README (data contract lineage)
+reference/                 original aiusage tracker README + source (data contract lineage)
 scripts/live_snapshot.py   profiled fetch helper: ssh/local/fixture/offline, --serve, --doctor, --print-config
 scripts/kaiusage-source    restricted source-host wrapper (SSH forced command)
 scripts/install-source-host.sh  installs the wrapper + optional authorized_keys line
@@ -189,7 +189,7 @@ Prerequisites to rebuild: Blood **0.0.19** at `~/.blood/bin/blood`, Clang/LLD 16
 make build        # blood build --release → bin/kaiusage
 make test         # 48 native Blood tests
 make verify       # check + test + build + CLI black-box tests + PTY tests (offline and live)
-make refresh      # fetch fresh four-period snapshot from k-server, regenerate app/src/snapshot.blood, rebuild
+make refresh      # fetch fresh four-period snapshot from your tracker host, regenerate snapshot.blood, rebuild
 make screenshots  # regenerate docs/screenshots from the built binary
 make live-check   # fixture parse + one live fetch sanity check
 make install      # ./install.sh into ~/.local/kaiusage + ~/.local/bin/kaiusage
@@ -203,7 +203,7 @@ Only the snapshot refresh changes bundled data. `make refresh` writes `data/*.js
 
 ### Verification record
 
-Run on l-server, 2026-12-25, against the final tree:
+Run locally, 2026-12-25, against the final tree:
 
 | Gate | Result |
 | --- | --- |
@@ -213,9 +213,9 @@ Run on l-server, 2026-12-25, against the final tree:
 | `python3 tests/cli_test.py` | **166 checks, all pass** — CLI contract, 160×44 views, scripted keys, periods, responsive frames at 120×36 / 100×30 / 80×24 / 60×20, exact-width lines, cells dump, fixture protocol |
 | `python3 tests/interactive_test.py --offline` | **20 checks, all pass** — real PTY, bundled snapshot, tab/period/metric/sort keys, help, offline refresh explanation, clean exit + alt-screen/cursor restore |
 | `python3 tests/interactive_test.py` (live) | **22 checks, all pass** — `● LIVE` reached, `R` SYNC → LIVE refresh, all views, help, clean exit; no helper process left behind |
-| `make live-check` | fixture ok; live ok (`k-server`, month calls 80,351 at 2026-12-25T08:13:16Z) |
+| `make live-check` | fixture ok; live ok (tracker host, month calls 80,351 at 2026-12-25T08:13:16Z) |
 | `python3 tests/test_connection.py` | **13 tests, all pass** — profile precedence, generic defaults, label derivation, remote quoting/tildef, SSH argv, source wrapper, doctor (human + JSON), temp-prefix installer + symlinked launch from another cwd, Herdr manifest/dry-run |
-| `kaiusage doctor` (installed profile) | `PASS profile / ssh client / fetch: k-server month calls=80,351` |
+| `kaiusage doctor` (installed profile) | `PASS profile / ssh client / fetch: tracker-host month calls=80,351` |
 | `make dist` + extracted install | tarball + sha256 written; extracted tree installs to a temp prefix, fixture doctor passes, linked command renders from an unrelated cwd |
 | Visual review | all four views + help + 100×30 compact shots reviewed as true-color PNGs from the real cell output (`docs/screenshots/`) |
 
@@ -223,9 +223,9 @@ Tests are intentionally data-coupled to the bundled snapshot (counts, top routes
 
 ## Known boundaries
 
-- **Read-only by design.** The dashboard never writes to k-server, restarts services, or touches magpie config. `R` only runs `aiusage --json`.
+- **Read-only by design.** The dashboard never writes to the tracker host, restarts services, or touches magpie config. `R` only runs `aiusage --json`.
 - **Cost is gateway cost.** `unpriced` calls are excluded from spend and called out in the attention rail / KPI card rather than guessed.
-- **UTC presentation.** Reset countdowns and instants are converted to UTC for unambiguous reading, regardless of k-server's local timezone. `today` buckets still follow k-server local midnight.
+- **UTC presentation.** Reset countdowns and instants are converted to UTC for unambiguous reading, regardless of the tracker host's timezone. `today` buckets still follow the tracker's local midnight.
 - **Attribution honesty.** The existing `aiusage` rollup attributes spend by provider, model+account, and agent. Where two CommandCode accounts share a provider label, KAIUSAGE preserves the tracker's own disambiguated labels (`user…DdCv`, `user…3GJi`) instead of inventing attribution.
 - **Live helper scope.** `R` needs password-less SSH from the machine running KAIUSAGE to the tracker host named by your profile (`KAIUSAGE_SSH_TARGET`, default alias `kaiusage-tracker`) and Python 3 on the reader host. Prefer a dedicated key, or the restricted forced-command style (`KAIUSAGE_REMOTE_COMMAND` + `scripts/kaiusage-source` on the tracker) when the viewer is someone else's machine. On the tracker host itself, use local mode (`KAIUSAGE_MODE=local`) or `python3 tools/refresh_snapshot.py --local`.
 - **Terminal support.** Needs a UTF-8 terminal with truecolor, rounded box-drawing, block elements and partial blocks (e.g. Ghostty, iTerm2, WezTerm, Kitty, Windows Terminal, VS Code). Without a TTY, use `--plain`/`--cells`.
@@ -235,4 +235,4 @@ Tests are intentionally data-coupled to the bundled snapshot (counts, top routes
 
 - [Batatui](https://github.com/orhun/batatui) by Orhun Parmaksız — TUI widgets, layout, terminal backend, test backend and renderer; MIT license retained in `vendor/batatui/LICENSE`.
 - [Blood](https://github.com/anomalyco/blood) — the language and compiler used to build the dashboard.
-- k-server's `aiusage` tracker (`~/.local/bin/aiusage` → `~/workspace/ai-usage-board/aiusage.py`) — the data contract and existing read-only board this dashboard is built on; a reference copy is kept in `reference/` for traceability.
+- The `aiusage` tracker this dashboard was built against — the data contract and existing read-only board it visualizes; a reference copy is kept in `reference/` for traceability. KAIUSAGE works with any host exposing the same `--json` rollups (see docs/CONNECTING.md).
