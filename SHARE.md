@@ -1,6 +1,6 @@
 # Sharing KAIUSAGE with the Blood community
 
-Status: kit prepared, nothing posted yet. One decision remains (step 1).
+Status: repo public (sanitized single-commit history), Batatui gallery PR open (orhun/batatui#5). Remaining: paste the Discord draft below into discord.gg/blood-lang (needs your account session).
 
 ## Where the community is
 
