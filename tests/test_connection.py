@@ -226,6 +226,11 @@ class InstallerTests(unittest.TestCase):
 
 
 class HerdrIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
     def test_plugin_manifest_and_scripts(self):
         plugin_dir = ROOT / "integrations" / "herdr"
         manifest = tomllib.loads((plugin_dir / "herdr-plugin.toml").read_text())
@@ -233,6 +238,64 @@ class HerdrIntegrationTests(unittest.TestCase):
         self.assertTrue(any(a["id"] == "pin" for a in manifest["actions"]))
         self.assertTrue(os.access(plugin_dir / "run-kaiusage.sh", os.X_OK))
         self.assertTrue(os.access(plugin_dir / "ensure_pane.py", os.X_OK))
+        self.assertTrue(os.access(plugin_dir / "ensure_hc_pane.py", os.X_OK))
+        hc_help = subprocess.run([sys.executable, str(plugin_dir / "ensure_hc_pane.py"), "--help"],
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(hc_help.returncode, 0, hc_help.stderr)
+
+    def test_hc_pane_ensure_and_check_with_stub(self):
+        fake = self.dir / "hc"
+        log = self.dir / "hc-args.log"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"ls\" ]; then\n"
+            "  if [ \"${FAKE_HC_LIVE:-}\" = 1 ]; then\n"
+            "    printf '%s\\n' '{\"terminals\":[{\"name\":\"kaiusage\",\"state\":\"live\",\"address\":\"t99\"}]}'\n"
+            "  else\n"
+            "    printf '%s\\n' '{\"terminals\":[]}'\n"
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = \"run\" ]; then\n"
+            f"  printf '%s\\n' \"$*\" >> '{log}'\n"
+            "  printf '%s\\n' '{\"address\":\"t99\"}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = \"read\" ]; then\n"
+            "  printf '%s\\n' 'KAIUSAGE / test  USAGE PULSE'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        env = {**os.environ, "HC_BIN_PATH": str(fake), "KAIUSAGE_HOME": str(ROOT)}
+        ensure = subprocess.run(
+            [sys.executable, str(ROOT / "integrations" / "herdr" / "ensure_hc_pane.py"), "--verbose"],
+            capture_output=True, text=True, timeout=20, env=env,
+        )
+        self.assertEqual(ensure.returncode, 0, ensure.stdout + ensure.stderr)
+        self.assertIn("started", ensure.stdout)
+        args = log.read_text(encoding="utf-8")
+        for needle in ("--name kaiusage", "--bg", "--no-parent", "--outlive-parent", "--keep", "run-kaiusage.sh"):
+            self.assertIn(needle, args)
+        check_live = subprocess.run(
+            [sys.executable, str(ROOT / "integrations" / "herdr" / "ensure_hc_pane.py"), "--check"],
+            capture_output=True, text=True, timeout=20, env={**env, "FAKE_HC_LIVE": "1"},
+        )
+        self.assertEqual(check_live.returncode, 0, check_live.stdout + check_live.stderr)
+        self.assertIn("running", check_live.stdout)
+        check_missing = subprocess.run(
+            [sys.executable, str(ROOT / "integrations" / "herdr" / "ensure_hc_pane.py"), "--check"],
+            capture_output=True, text=True, timeout=20, env=env,
+        )
+        self.assertNotEqual(check_missing.returncode, 0)
+        dry = subprocess.run(
+            [sys.executable, str(ROOT / "integrations" / "herdr" / "ensure_hc_pane.py"), "--dry-run"],
+            capture_output=True, text=True, timeout=20, env=env,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("would ensure", dry.stdout)
 
     def test_ensure_pane_dry_run_and_help(self):
         script = ROOT / "integrations" / "herdr" / "ensure_pane.py"

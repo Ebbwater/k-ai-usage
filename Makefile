@@ -4,7 +4,7 @@ SHELL := /bin/sh
 BLOOD ?= $(shell if [ -x "$(HOME)/.blood/toolchains/v0.0.19/blood" ]; then echo "$(HOME)/.blood/toolchains/v0.0.19/blood"; else echo "$(HOME)/.blood/bin/blood"; fi)
 BLOOD_PATH := PATH="$(HOME)/.blood/bin:$$PATH"
 
-.PHONY: all build check test lint verify refresh snapshot screenshots interactive interactive-offline live-check install doctor herdr-pin source-host dist clean
+.PHONY: all build check test lint verify refresh snapshot screenshots interactive interactive-offline live-check install doctor herdr-pin hc-pin source-host dist clean
 
 all: build
 
@@ -51,7 +51,10 @@ doctor: build
 	./kaiusage doctor
 
 herdr-pin:
-	python3 integrations/herdr/ensure_pane.py --focus --verbose
+	@if command -v hc >/dev/null 2>&1; then python3 integrations/herdr/ensure_hc_pane.py --verbose; else python3 integrations/herdr/ensure_pane.py --focus --verbose; fi
+
+hc-pin:
+	python3 integrations/herdr/ensure_hc_pane.py --verbose
 
 source-host:
 	scripts/install-source-host.sh $(SOURCE_HOST_ARGS)

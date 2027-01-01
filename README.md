@@ -19,6 +19,10 @@ kaiusage                                                   # dashboard (also: ./
 
 ./kaiusage --offline        # bundled snapshot only, no helper
 ./kaiusage --help
+
+# optional persistent pane:
+./install.sh --mode local --herdr-pin   # uses `hc` when available
+hc attach kaiusage                       # detach with Ctrl+\
 ```
 
 The installed command works from any directory. Running `./kaiusage` inside a
@@ -174,7 +178,7 @@ scripts/kaiusage-source    restricted source-host wrapper (SSH forced command)
 scripts/install-source-host.sh  installs the wrapper + optional authorized_keys line
 install.sh                 client installer: prefix copy, command link, profile writer
 config/kaiusage.env.example  annotated connection-profile template
-integrations/herdr/        idempotent Herdr pin (ensure_pane.py + plugin manifest + restart loop)
+integrations/herdr/        persistent Herdr/hc pane: ensure_hc_pane.py (herdr-core `hc`), legacy ensure_pane.py + plugin manifest, run-kaiusage.sh restart loop
 docs/CONNECTING.md         standard connect guide: profiles, SSH alias, restricted keys, history, Herdr
 tools/                     gen_snapshot.py, refresh_snapshot.py, screenshots.py, render_png.py
 tests/                     cli_test.py, test_connection.py, test_history.py, test_local_aiusage.py, interactive_test.py (PTY + pyte)
@@ -205,9 +209,10 @@ make screenshots  # regenerate docs/screenshots from the built binary
 make live-check   # fixture parse + one live fetch sanity check
 make install      # ./install.sh into ~/.local/kaiusage + ~/.local/bin/kaiusage
 make doctor       # kaiusage doctor (profile validation + one fetch)
-make herdr-pin    # idempotently pin/focus the KAIUSAGE Herdr workspace
+make herdr-pin    # pin a Herdr/hc pane (uses `hc` when available, else legacy `herdr`)
+make hc-pin       # ensure the named hc terminal `kaiusage` (attach: hc attach kaiusage)
 make source-host  # install the restricted wrapper on this (tracker) host
-make dist         # release tarball + sha256 under dist/
+make dist         # complete release tarball (runtime + full source) + sha256 under dist/
 ```
 
 Only the snapshot refresh changes bundled data. `make refresh` writes `data/*.json`, `data/meta.json`, and regenerates `app/src/snapshot.blood`; commit those together with the rebuilt binary and refreshed screenshots.
@@ -226,11 +231,11 @@ profile now points at the local tracker):
 | `python3 tests/interactive_test.py --offline` | **24 checks, all pass** — real PTY, bundled snapshot, five-tab cycle, period/metric/sort keys, help, offline refresh explanation, clean exit + alt-screen/cursor restore |
 | `python3 tests/interactive_test.py` (live) | **23 checks, all pass** — `● LIVE` reached from the local tracker, `R` SYNC → LIVE refresh, all five views, help, clean exit; no helper process left behind |
 | `make live-check` | fixture ok; live ok (local tracker, month calls 22,378 at 2027-01-01T20:30:45Z) |
-| `python3 tests/test_connection.py` | **13 tests, all pass** — profile precedence, generic defaults, label derivation, remote quoting/tildef, SSH argv, source wrapper, doctor (human + JSON), temp-prefix installer + symlinked launch from another cwd, Herdr manifest/dry-run |
+| `python3 tests/test_connection.py` | **14 tests, all pass** — profile precedence, generic defaults, label derivation, remote quoting/tildef, SSH argv, source wrapper, doctor (human + JSON), temp-prefix installer + symlinked launch from another cwd, Herdr/hc manifest, hc pane ensure/check with stub, legacy Herdr dry-run |
 | `python3 tests/test_history.py` | **10 tests, all pass** — private append/dedup, correlated gaps/corrupt lines, retention rewrite, fixture/offline no-write, clear, framed history protocol, local live archive, real PTY History tab + auto-refresh |
 | `python3 tests/test_local_aiusage.py` | **10 tests, all pass** — temp SQLite fixtures: per-call OpenCode usage, Hermes aggregates, today/7d/30d/all buckets, host-agnostic labels for every discovered provider, local magpie gateway mode, Anthropic + Codex + agy quota mapping, standard-path auto-discovery, bundled tracker fallback |
 | `kaiusage doctor` (installed profile) | `PASS profile / ssh client / fetch / history` |
-| `make dist` + extracted install | release tarball + sha256 (`kaiusage-1.0.3-linux-x86_64.tar.gz`); helpers remain `scripts/live_snapshot.py` + `scripts/local_aiusage.py` |
+| `make dist` + extracted install | complete release tarball + sha256 (`kaiusage-1.0.3-linux-x86_64.tar.gz`): runtime helpers + `app/` UI source + `scripts/local_aiusage.py` tracker + `vendor/batatui/` source + `integrations/herdr/ensure_hc_pane.py` |
 | Visual review | existing four views + help + 100×30 compact shots; History view verified via headless cells and the live PTY test |
 
 Tests are intentionally data-coupled to the bundled snapshot (counts, top routes, costs). If you refresh `data/`, update the few numeric assertions in `app/src/tests.blood` / `tests/cli_test.py` before committing.

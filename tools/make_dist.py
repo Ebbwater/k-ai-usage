@@ -3,9 +3,11 @@
 
     make dist            # or: python3 tools/make_dist.py [--version X.Y.Z] [--out DIR]
 
-The tarball is a runtime tree: prebuilt binary, launcher, helper scripts,
-bundled data, connection docs, and the Herdr integration. `install.sh`
-inside it does the rest. Rebuilding from source still uses `make build`.
+The tarball is a complete release tree: prebuilt binary, launcher, helper
+scripts, bundled data, connection docs, Herdr/hc integration, and the full
+UI + tracker source (`app/`, `scripts/`, `vendor/batatui/`, tools, tests,
+reference). `install.sh` inside it does the runtime install; rebuilding from
+source still uses `make build`.
 """
 from __future__ import annotations
 
@@ -36,7 +38,11 @@ RUNTIME_DIRS = [
     "data",
     "docs",
     "integrations",
-    "vendor/batatui/LICENSE",
+    "app",
+    "tools",
+    "tests",
+    "reference",
+    "vendor/batatui",
 ]
 
 
@@ -96,8 +102,9 @@ def main(argv: list[str]) -> int:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
         # An executable bit sometimes gets lost in copytree on odd filesystems.
-        for rel in ("install.sh", "kaiusage", "scripts/live_snapshot.py", "scripts/kaiusage-source",
-                    "scripts/install-source-host.sh", "integrations/herdr/ensure_pane.py",
+        for rel in ("install.sh", "kaiusage", "scripts/live_snapshot.py", "scripts/local_aiusage.py",
+                    "scripts/kaiusage-source", "scripts/install-source-host.sh",
+                    "integrations/herdr/ensure_pane.py", "integrations/herdr/ensure_hc_pane.py",
                     "integrations/herdr/run-kaiusage.sh", "bin/kaiusage"):
             p = stage / rel
             if p.exists():

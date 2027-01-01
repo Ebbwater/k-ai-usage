@@ -270,22 +270,38 @@ curl -fsSL https://www.ebbwater.net/tools/kaiusage/kaiusage-<version>-<os>-<arch
 The GitHub release on `Ebbwater/k-ai-usage` remains the canonical source;
 the installer tries the Ebbwater mirror first and falls back to GitHub.
 
-## 7. Pin it in Herdr
+## 7. Pin it in Herdr / hc (herdr-core)
 
-The repo ships an optional Herdr plugin that keeps a dedicated
-`KAIUSAGE` workspace present and repaints it after restarts:
+The repo ships both pane paths. With modern `hc` (herdr-core), the pane is a
+named persistent terminal `kaiusage`:
 
 ```sh
-# one-off pin (idempotent; refuses to type into a non-shell pane):
-python3 integrations/herdr/ensure_pane.py --focus --verbose
+# from a checkout or tarball:
+python3 integrations/herdr/ensure_hc_pane.py --verbose   # ensure background terminal
+python3 integrations/herdr/ensure_hc_pane.py --attach    # ensure + attach now
+hc attach kaiusage                                       # attach from any terminal later
+# or:
+make hc-pin
+./install.sh --mode local --hc-pin   # install + ensure the pane in one step
+```
 
-# persistent: link the plugin so every server start re-pins it
+`ensure_hc_pane.py` starts `integrations/herdr/run-kaiusage.sh` with
+`hc run --bg --no-parent --outlive-parent --keep`, so the pane survives the
+caller, restarts the dashboard if it exits, and can be reattached with
+`hc attach kaiusage`. `--check` exits nonzero when it is not running;
+`--dry-run` prints the command.
+
+Legacy `herdr` workspaces are still supported (and `--herdr-pin` selects the
+`hc` path automatically when `hc` is on PATH):
+
+```sh
+python3 integrations/herdr/ensure_pane.py --focus --verbose
 herdr plugin link /path/to/k-ai-usage/integrations/herdr --enabled
 herdr plugin action invoke kaiusage.pane.pin
 herdr plugin action invoke kaiusage.pane.check
 ```
 
-The pane runs `integrations/herdr/run-kaiusage.sh`, which restarts the
+Both paths run `integrations/herdr/run-kaiusage.sh`, which restarts the
 dashboard if it exits, so the pinned pane never degrades into a bare shell.
 `ensure_pane.py --check` reports `running` / `not running` / `skipped`
 without changing anything; `--dry-run` prints the plan.

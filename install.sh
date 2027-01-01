@@ -41,7 +41,9 @@ Usage: install.sh [options]
   --force               Replace an existing non-symlink command path
   --force-config        Overwrite an existing profile file
   --no-link             Do not link BIN_DIR/kaiusage
-  --herdr-pin           After installing, pin/focus a Herdr KAIUSAGE pane
+  --herdr-pin           After installing, pin a Herdr/hc KAIUSAGE pane
+                        (uses `hc` when available, else legacy `herdr`)
+  --hc-pin              Alias for --herdr-pin (prefer herdr-core/hc)
   --doctor              After installing, run kaiusage doctor
   --uninstall           Remove the install tree and command link
   --purge-config        With --uninstall, also remove the profile file
@@ -159,7 +161,7 @@ while [ $# -gt 0 ]; do
     --force) FORCE=1; shift ;;
     --force-config) FORCE_CONFIG=1; shift ;;
     --no-link) NO_LINK=1; shift ;;
-    --herdr-pin) HERDR_PIN=1; shift ;;
+    --herdr-pin|--hc-pin) HERDR_PIN=1; shift ;;
     --doctor) DOCTOR=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge-config) PURGE_CONFIG=1; shift ;;
@@ -214,13 +216,14 @@ cp "$ROOT/scripts/install-source-host.sh" "$PREFIX/scripts/install-source-host.s
 cp "$ROOT/config/kaiusage.env.example" "$PREFIX/config/kaiusage.env.example"
 cp "$ROOT/data/"*.json "$PREFIX/data/"
 cp "$ROOT/integrations/herdr/ensure_pane.py" "$PREFIX/integrations/herdr/ensure_pane.py"
+cp "$ROOT/integrations/herdr/ensure_hc_pane.py" "$PREFIX/integrations/herdr/ensure_hc_pane.py"
 cp "$ROOT/integrations/herdr/herdr-plugin.toml" "$PREFIX/integrations/herdr/herdr-plugin.toml"
 cp "$ROOT/integrations/herdr/run-kaiusage.sh" "$PREFIX/integrations/herdr/run-kaiusage.sh"
 cp "$ROOT/docs/CONNECTING.md" "$PREFIX/CONNECTING.md" 2>/dev/null || true
 cp "$ROOT/README.md" "$PREFIX/README.md" 2>/dev/null || true
 chmod +x "$PREFIX/kaiusage" "$PREFIX/bin/kaiusage" "$PREFIX/scripts/live_snapshot.py" \
   "$PREFIX/scripts/local_aiusage.py" "$PREFIX/scripts/kaiusage-source" "$PREFIX/scripts/install-source-host.sh" \
-  "$PREFIX/integrations/herdr/ensure_pane.py" "$PREFIX/integrations/herdr/run-kaiusage.sh"
+  "$PREFIX/integrations/herdr/ensure_pane.py" "$PREFIX/integrations/herdr/ensure_hc_pane.py" "$PREFIX/integrations/herdr/run-kaiusage.sh"
 
 if [ -e "$CONFIG" ] && [ "$FORCE_CONFIG" -eq 0 ]; then
   echo "profile kept: $CONFIG"
@@ -267,7 +270,11 @@ echo "installed: $PREFIX"
 echo "run:       $PREFIX/kaiusage"
 
 if [ "$HERDR_PIN" -eq 1 ]; then
-  KAIUSAGE_HOME=$PREFIX python3 "$PREFIX/integrations/herdr/ensure_pane.py" --focus --verbose
+  if command -v hc >/dev/null 2>&1; then
+    KAIUSAGE_HOME=$PREFIX python3 "$PREFIX/integrations/herdr/ensure_hc_pane.py" --verbose
+  else
+    KAIUSAGE_HOME=$PREFIX python3 "$PREFIX/integrations/herdr/ensure_pane.py" --focus --verbose
+  fi
 fi
 if [ "$DOCTOR" -eq 1 ]; then
   KAIUSAGE_CONFIG=$CONFIG "$PREFIX/kaiusage" doctor
