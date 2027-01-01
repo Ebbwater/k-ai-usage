@@ -11,10 +11,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import pty
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -215,6 +218,66 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertEqual(len(plain.stdout.splitlines()), 44)
         self.assertIn("test-tracker", plain.stdout)
+
+    def test_install_wizard_local_with_pty(self):
+        prefix = self.dir / "wiz-prefix"
+        bin_dir = self.dir / "wiz-bin"
+        config = self.dir / "wiz.env"
+        home = self.dir / "wiz-home"
+        home.mkdir()
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(ROOT)
+            env = {**os.environ, "HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin", "TERM": "xterm"}
+            os.execve("/bin/sh", ["/bin/sh", str(ROOT / "install.sh"),
+                                  "--prefix", str(prefix), "--bin-dir", str(bin_dir), "--config", str(config)], env)
+        buf = b""
+        sent = 0
+        status = None
+        try:
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    buf += chunk
+                text = buf.decode(errors="replace")
+                if sent == 0 and "Choose [1]:" in text:
+                    os.write(fd, b"1\n"); sent = 1
+                elif sent == 1 and "Display label" in text:
+                    os.write(fd, b"\n"); sent = 2
+                elif sent == 2 and "Enable local history" in text:
+                    os.write(fd, b"n\n"); sent = 3
+                elif sent == 3 and "Pin KAIUSAGE" in text:
+                    os.write(fd, b"n\n"); sent = 4
+                done, st = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status = st
+                    break
+            if status is None:
+                try:
+                    os.kill(pid, 15)
+                except ProcessLookupError:
+                    pass
+                _, status = os.waitpid(pid, 0)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        text = buf.decode(errors="replace")
+        self.assertIsNotNone(status)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, text[-1500:])
+        self.assertTrue(config.exists())
+        profile = config.read_text()
+        self.assertIn("KAIUSAGE_MODE='local'", profile)
+        self.assertIn("KAIUSAGE_LOCAL_BIN=", profile)
+        self.assertIn("doctor: ok", text)
 
     def test_installer_refuses_unknown_mode(self):
         done = subprocess.run(

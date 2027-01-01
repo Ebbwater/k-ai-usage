@@ -12,14 +12,17 @@ LABEL=${KAIUSAGE_SOURCE_LABEL:-ai-usage-host}
 REMOTE_BIN=${KAIUSAGE_REMOTE_BIN:-aiusage}
 REMOTE_COMMAND=${KAIUSAGE_REMOTE_COMMAND:-}
 LOCAL_BIN=${KAIUSAGE_LOCAL_BIN:-}
+HISTORY_ENABLED=${KAIUSAGE_HISTORY_ENABLED:-}
 REBUILD=0
 FORCE=0
 FORCE_CONFIG=0
 NO_LINK=0
 HERDR_PIN=0
-DOCTOR=0
+DOCTOR=1
 UNINSTALL=0
 PURGE_CONFIG=0
+EXPLICIT_CONN=0
+WIZ_ANS=""
 
 usage() {
   cat <<'EOF'
@@ -44,21 +47,98 @@ Usage: install.sh [options]
   --herdr-pin           After installing, pin a Herdr/hc KAIUSAGE pane
                         (uses `hc` when available, else legacy `herdr`)
   --hc-pin              Alias for --herdr-pin (prefer herdr-core/hc)
-  --doctor              After installing, run kaiusage doctor
+  --doctor              Run kaiusage doctor after install (default)
+  --no-doctor           Skip the automatic doctor check
   --uninstall           Remove the install tree and command link
   --purge-config        With --uninstall, also remove the profile file
   -h, --help            Show this help
 
+First run:
+  With no profile and no --mode/--host/--local-bin flags, a terminal install
+  runs a short wizard (local tracker / remote SSH / offline), writes the
+  profile, optionally enables local history and pins an hc/herdr pane, then
+  runs `kaiusage doctor`.
+
 Examples:
+  curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh
+  ./install.sh --mode local --hc-pin
   ./install.sh --host user@tracker-host --label my-tracker --herdr-pin
-  ./install.sh --mode local --doctor
-  ./install.sh --mode fixture --doctor
 EOF
 }
 
 die() { echo "install: $*" >&2; exit 2; }
 shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+can_prompt() {
+  ( : < /dev/tty ) 2>/dev/null && ( : > /dev/tty ) 2>/dev/null
+}
+
+wizard_ask() {
+  _prompt=$1
+  _default=$2
+  WIZ_ANS=""
+  printf '%s' "$_prompt" > /dev/tty
+  IFS= read -r WIZ_ANS < /dev/tty || WIZ_ANS=""
+  if [ -z "$WIZ_ANS" ]; then WIZ_ANS=$_default; fi
+}
+
+wizard_yesno() {
+  _prompt=$1
+  _default=$2
+  wizard_ask "$_prompt" "$_default"
+  case "$(printf '%s' "$WIZ_ANS" | tr '[:upper:]' '[:lower:]')" in
+    y|yes|1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+wizard_common_options() {
+  if wizard_yesno "Enable local history archive? [y/N]: " "n"; then
+    HISTORY_ENABLED=1
+  fi
+  if command -v hc >/dev/null 2>&1 || command -v herdr >/dev/null 2>&1; then
+    if wizard_yesno "Pin KAIUSAGE in a persistent pane? [Y/n]: " "y"; then
+      HERDR_PIN=1
+    fi
+  fi
+}
+
+run_wizard() {
+  _host_default=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo this-host)
+  {
+    printf '\nKAIUSAGE first-time setup\n'
+    printf '  1) Local machine tracker (recommended: reads this machine, no SSH)\n'
+    printf '  2) Remote tracker over SSH (aiusage --json on another host)\n'
+    printf '  3) Offline bundled snapshot only\n'
+  } > /dev/tty
+  wizard_ask "Choose [1]: " "1"
+  case "$WIZ_ANS" in
+    2)
+      MODE=ssh
+      wizard_ask "SSH target (alias or user@host) [kaiusage-tracker]: " "kaiusage-tracker"
+      TARGET=$WIZ_ANS
+      _target_host=${TARGET##*@}
+      _target_host=${_target_host%%.*}
+      _target_host=${_target_host%%:*}
+      wizard_ask "Display label [${_target_host:-ai-usage-host}]: " "${_target_host:-ai-usage-host}"
+      LABEL=$WIZ_ANS
+      wizard_common_options
+      ;;
+    3)
+      MODE=offline
+      wizard_ask "Display label [offline]: " "offline"
+      LABEL=$WIZ_ANS
+      ;;
+    *)
+      MODE=local
+      wizard_ask "Display label [${_host_default}]: " "$_host_default"
+      LABEL=$WIZ_ANS
+      wizard_common_options
+      ;;
+  esac
+  printf 'Setup: mode=%s label=%s\n' "$MODE" "$LABEL" > /dev/tty
 }
 
 # --- Remote bootstrap -------------------------------------------------------
@@ -149,12 +229,12 @@ while [ $# -gt 0 ]; do
     --prefix) PREFIX=$2; shift 2 ;;
     --bin-dir) BIN_DIR=$2; shift 2 ;;
     --config) CONFIG=$2; shift 2 ;;
-    --mode) MODE=$2; shift 2 ;;
-    --host|--ssh-target) TARGET=$2; shift 2 ;;
-    --label|--source-label) LABEL=$2; shift 2 ;;
-    --remote-bin) REMOTE_BIN=$2; shift 2 ;;
-    --remote-command) REMOTE_COMMAND=$2; shift 2 ;;
-    --local-bin) LOCAL_BIN=$2; shift 2 ;;
+    --mode) MODE=$2; EXPLICIT_CONN=1; shift 2 ;;
+    --host|--ssh-target) TARGET=$2; EXPLICIT_CONN=1; shift 2 ;;
+    --label|--source-label) LABEL=$2; EXPLICIT_CONN=1; shift 2 ;;
+    --remote-bin) REMOTE_BIN=$2; EXPLICIT_CONN=1; shift 2 ;;
+    --remote-command) REMOTE_COMMAND=$2; EXPLICIT_CONN=1; shift 2 ;;
+    --local-bin) LOCAL_BIN=$2; EXPLICIT_CONN=1; shift 2 ;;
     --repo) REPO=$2; shift 2 ;;
     --version) RELEASE_TAG=$2; shift 2 ;;
     --rebuild) REBUILD=1; shift ;;
@@ -163,6 +243,7 @@ while [ $# -gt 0 ]; do
     --no-link) NO_LINK=1; shift ;;
     --herdr-pin|--hc-pin) HERDR_PIN=1; shift ;;
     --doctor) DOCTOR=1; shift ;;
+    --no-doctor) DOCTOR=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge-config) PURGE_CONFIG=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -192,6 +273,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
   if [ -d "$PREFIX" ]; then rm -rf "$PREFIX"; echo "removed: $PREFIX"; fi
   if [ "$PURGE_CONFIG" -eq 1 ] && [ -f "$CONFIG" ]; then rm -f "$CONFIG"; echo "removed: $CONFIG"; fi
   exit 0
+fi
+
+if [ ! -f "$CONFIG" ] && [ "$FORCE_CONFIG" -eq 0 ] && [ "$EXPLICIT_CONN" -eq 0 ] && can_prompt; then
+  run_wizard
 fi
 
 case $MODE in ssh|local|fixture|offline) ;; *) die "--mode must be ssh, local, fixture, or offline" ;; esac
@@ -248,6 +333,9 @@ else
     elif [ "$MODE" = fixture ]; then
       printf 'KAIUSAGE_FIXTURE_DIR=%s\n' "$(shell_quote "$PREFIX/data")"
     fi
+    if [ "$HISTORY_ENABLED" = 1 ] || [ "$HISTORY_ENABLED" = true ]; then
+      printf "KAIUSAGE_HISTORY_ENABLED='1'\n"
+    fi
   } > "$CONFIG"
   chmod 600 "$CONFIG"
   echo "profile written: $CONFIG"
@@ -277,5 +365,8 @@ if [ "$HERDR_PIN" -eq 1 ]; then
   fi
 fi
 if [ "$DOCTOR" -eq 1 ]; then
-  KAIUSAGE_CONFIG=$CONFIG "$PREFIX/kaiusage" doctor
+  if ! KAIUSAGE_CONFIG=$CONFIG "$PREFIX/kaiusage" doctor; then
+    echo "install: doctor failed — files are installed; fix $CONFIG and rerun: kaiusage doctor" >&2
+    exit 1
+  fi
 fi

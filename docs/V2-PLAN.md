@@ -212,6 +212,10 @@ on the current machine, with no machine-specific hardcoding:
 - **Production wiring:** `local` mode falls back to the bundled tracker when
   `KAIUSAGE_LOCAL_BIN` is unset; `install.sh --mode local` writes that path by
   default; `local_aiusage.py` is copied by `install.sh` and `make dist`.
+  With no existing profile/connection flags in a terminal, `install.sh` runs
+  a `/dev/tty` first-run wizard (local/SSH/offline, label, history, optional
+  hc/herdr pane), writes the profile, and runs `doctor` automatically
+  (`--no-doctor` skips; `hc` named-terminal pane via `ensure_hc_pane.py`).
   Tests: `tests/test_local_aiusage.py` (10 tests: temp SQLite fixtures,
   host-agnostic labels for every discovered provider, gateway mode, Codex +
   Anthropic + agy quota mapping, standard-path discovery, bundled fallback).

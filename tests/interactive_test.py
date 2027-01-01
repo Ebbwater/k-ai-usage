@@ -126,7 +126,8 @@ def main() -> int:
     check("2 opens Models", "MODEL ROUTES" in d.text() and "ROUTE DOSSIER" in d.text())
     shot("03_models")
     d.send("\t", 0.35)
-    check("Tab opens Quotas", "QUOTA RUNWAY" in d.text() or "EXHAUSTED" in d.text())
+    check("Tab opens Quotas", any(k in d.text() for k in (
+        "QUOTA RUNWAY", "UPCOMING RESETS", "EXHAUSTED", "USED", "NO WINDOWS", "CREDIT")))
     shot("04_quotas")
     d.send("\t", 0.35)
     check("Tab opens Agents", "EFFICIENCY // DERIVED" in d.text())

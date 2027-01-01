@@ -10,10 +10,16 @@ It turns the tracker's `--json` rollups into an interactive, responsive five-vie
 
 ```sh
 # one line (Ebbwater mirror: installer + tarball hosted on ebbwater.net):
-curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh -s -- --host user@tracker-host --label my-tracker --doctor
+# In a terminal this runs a first-time wizard: local tracker / remote SSH /
+# offline, history + optional hc pane, writes the profile, then runs doctor.
+curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh
+
+# non-interactive remote install:
+curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh -s -- --host user@tracker-host --label my-tracker
 
 # ...or from a checkout / release tarball:
-./install.sh --host user@tracker-host --label my-tracker   # writes a connection profile
+./install.sh                      # wizard when no profile exists
+./install.sh --host user@tracker-host --label my-tracker   # flag-driven setup
 kaiusage doctor                                            # validate + one live fetch
 kaiusage                                                   # dashboard (also: ./kaiusage from the repo)
 
@@ -231,7 +237,7 @@ profile now points at the local tracker):
 | `python3 tests/interactive_test.py --offline` | **24 checks, all pass** — real PTY, bundled snapshot, five-tab cycle, period/metric/sort keys, help, offline refresh explanation, clean exit + alt-screen/cursor restore |
 | `python3 tests/interactive_test.py` (live) | **23 checks, all pass** — `● LIVE` reached from the local tracker, `R` SYNC → LIVE refresh, all five views, help, clean exit; no helper process left behind |
 | `make live-check` | fixture ok; live ok (local tracker, month calls 22,378 at 2027-01-01T20:30:45Z) |
-| `python3 tests/test_connection.py` | **14 tests, all pass** — profile precedence, generic defaults, label derivation, remote quoting/tildef, SSH argv, source wrapper, doctor (human + JSON), temp-prefix installer + symlinked launch from another cwd, Herdr/hc manifest, hc pane ensure/check with stub, legacy Herdr dry-run |
+| `python3 tests/test_connection.py` | **15 tests, all pass** — profile precedence, generic defaults, label derivation, remote quoting/tildef, SSH argv, source wrapper, doctor (human + JSON), temp-prefix installer + symlinked launch from another cwd, first-run wizard over a PTY, Herdr/hc manifest, hc pane ensure/check with stub, legacy Herdr dry-run |
 | `python3 tests/test_history.py` | **10 tests, all pass** — private append/dedup, correlated gaps/corrupt lines, retention rewrite, fixture/offline no-write, clear, framed history protocol, local live archive, real PTY History tab + auto-refresh |
 | `python3 tests/test_local_aiusage.py` | **10 tests, all pass** — temp SQLite fixtures: per-call OpenCode usage, Hermes aggregates, today/7d/30d/all buckets, host-agnostic labels for every discovered provider, local magpie gateway mode, Anthropic + Codex + agy quota mapping, standard-path auto-discovery, bundled tracker fallback |
 | `kaiusage doctor` (installed profile) | `PASS profile / ssh client / fetch / history` |

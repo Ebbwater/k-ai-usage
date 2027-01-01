@@ -20,13 +20,26 @@ One line (EW mirror — the installer and release tarball are hosted on the
 Ebbwater site, so no GitHub credentials are needed):
 
 ```sh
-curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh -s -- --host user@tracker-host --label my-tracker --doctor
+# interactive first-time wizard (local / SSH / offline + doctor):
+curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh
+
+# non-interactive remote setup:
+curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh -s -- --host user@tracker-host --label my-tracker
 ```
 
 The hosted script bootstraps by downloading the sibling tarball
 (`kaiusage-<version>-<os>-<arch>.tar.gz`), verifies its `.sha256`, and then
 runs the full installer below. (`use.ai` does not work for this: it is an
 unrelated live site whose `/install.sh` returns its homepage HTML.)
+
+On a terminal with no existing profile and no connection flags, `install.sh`
+opens a first-run wizard on `/dev/tty` (so it works through `curl | sh`). It
+asks local machine tracker / remote SSH / offline, label, whether to enable the
+local history archive, and whether to pin a persistent `hc`/`herdr` pane. It
+writes `~/.config/kaiusage/kaiusage.env`, installs, and runs `doctor`
+automatically; `--no-doctor` skips the check and `--force-config` overwrites an
+existing profile. In non-interactive use, pass `--mode`/`--host`/`--label`
+flags explicitly.
 
 From a checkout (or an extracted release tarball):
 
@@ -42,7 +55,7 @@ From a checkout (or an extracted release tarball):
 `--force-config`). Useful flags: `--mode local|fixture|offline`,
 `--remote-bin PATH`, `--remote-command CMD`, `--ssh-key` is set via the
 profile (below), `--prefix DIR`, `--bin-dir DIR`, `--rebuild`,
-`--doctor`, `--herdr-pin`, `--uninstall [--purge-config]`.
+`--no-doctor`, `--hc-pin`/`--herdr-pin`, `--uninstall [--purge-config]`.
 
 The launcher resolves symlinks and loads the profile, so the linked command
 works from any directory and in any shell. Directly invoking
