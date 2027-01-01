@@ -2,7 +2,9 @@ namespace kaiusage
 
 // Application state and the derived views that every screen shares.
 
-pub const TABS: u64 = 4
+pub const TAB_COUNT: u64 = 5
+pub const PERIOD_COUNT: u64 = 4
+pub const TABS: u64 = TAB_COUNT
 
 pub struct Dashboard {
     pub periods: PeriodBundle = PeriodBundle {}
@@ -24,6 +26,13 @@ pub struct Dashboard {
     pub captured_epoch: i64 = 0
     pub source_host: str = "tracker-host"
     pub heartbeat: u64 = 0
+    pub history: HistoryPayload = HistoryPayload {}
+    pub history_loaded: bool = false
+    pub history_loading: bool = false
+    pub history_stale: bool = false
+    pub auto_refresh_secs: u64 = 0
+    pub alert_seen: str = ""
+    pub alert_text: str = ""
 }
 
 pub fn Dashboard.bundled() -> Dashboard {
@@ -70,6 +79,7 @@ pub fn tab_index(name: str) -> Option<u64> {
         "models" => .Some(1)
         "quotas" => .Some(2)
         "agents" => .Some(3)
+        "history" => .Some(4)
         _ => .None
     }
 }
@@ -95,7 +105,7 @@ pub fn sort_index(name: str) -> Option<u64> {
 }
 
 pub fn Dashboard.select_period(mut d: Dashboard, period: u64) {
-    d.period = period % TABS
+    d.period = period % PERIOD_COUNT
     d.model_sel = 0
     d.agent_sel = 0
     d.quota_scroll = 0
@@ -103,20 +113,54 @@ pub fn Dashboard.select_period(mut d: Dashboard, period: u64) {
 
 /// Merge a verified live payload over the bundled snapshots.
 pub fn Dashboard.apply_live(mut d: Dashboard, payload: LivePayload) {
-    d.periods = payload.periods.clone()
+    let incoming = payload.periods.clone()
+    let month = bundle_snapshot(incoming.clone(), 2)
+    let alert_msg = ""
+    let seen = d.alert_seen.clone()
+    for w in quota_windows(month) {
+        if w.used < 80.0 { continue }
+        let reset_txt = w.reset ?? "no-reset"
+        let key = "${w.group}|${w.window}|${reset_txt}\n"
+        if seen.contains(key.clone()) { continue }
+        seen.push(key)
+        if alert_msg.is_empty() {
+            if w.used >= 100.0 {
+                alert_msg = "Alert: ${clip(w.group.clone(), 24)} ${clip(w.window.clone(), 14)} exhausted"
+            } else {
+                alert_msg = "Alert: ${clip(w.group.clone(), 24)} ${clip(w.window.clone(), 14)} at ${pct0(w.used)}"
+            }
+        }
+    }
+    d.alert_seen = seen
+    d.alert_text = alert_msg.clone()
+    d.periods = incoming
     d.source_host = if payload.source_host.is_empty() { "tracker-host".clone() } else { payload.source_host.clone() }
     d.captured_at = payload.captured_at.clone()
     d.captured_epoch = parse_epoch(payload.captured_at) ?? 0
     d.live = true
     d.refreshing = false
+    d.history_stale = true
     d.model_sel = 0
     d.agent_sel = 0
     d.quota_scroll = 0
-    d.set_status("Live snapshot loaded", 1)
+    if alert_msg.is_empty() {
+        d.set_status("Live snapshot loaded", 1)
+    } else {
+        d.set_status(alert_msg, 2)
+    }
+}
+
+pub fn Dashboard.apply_history(mut d: Dashboard, payload: HistoryPayload) {
+    d.history = payload.clone()
+    d.history_loaded = true
+    d.history_loading = false
+    d.history_stale = false
+    d.set_status("History loaded", 1)
 }
 
 pub fn Dashboard.mark_error(mut d: Dashboard, message: str) {
     d.refreshing = false
+    d.history_loading = false
     d.set_status(clip(message, 96), 2)
 }
 
@@ -158,17 +202,18 @@ pub fn Dashboard.handle_key(mut d: Dashboard, key: str) -> batatui.Action {
         "2" => { d.tab = 1; return .Redraw }
         "3" => { d.tab = 2; return .Redraw }
         "4" => { d.tab = 3; return .Redraw }
-        "\t" | "\x1b[C" => { d.tab = (d.tab + 1) % TABS; return .Redraw }
-        "\x1b[Z" | "\x1b[D" => { d.tab = (d.tab + TABS - 1) % TABS; return .Redraw }
+        "5" => { d.tab = 4; return .Redraw }
+        "\t" | "\x1b[C" => { d.tab = (d.tab + 1) % TAB_COUNT; return .Redraw }
+        "\x1b[Z" | "\x1b[D" => { d.tab = (d.tab + TAB_COUNT - 1) % TAB_COUNT; return .Redraw }
         "p" => {
-            d.period = (d.period + 1) % TABS
+            d.period = (d.period + 1) % PERIOD_COUNT
             d.model_sel = 0
             d.agent_sel = 0
             d.quota_scroll = 0
             return .Redraw
         }
         "P" => {
-            d.period = (d.period + TABS - 1) % TABS
+            d.period = (d.period + PERIOD_COUNT - 1) % PERIOD_COUNT
             d.model_sel = 0
             d.agent_sel = 0
             d.quota_scroll = 0
@@ -206,6 +251,9 @@ pub fn Dashboard.handle_key(mut d: Dashboard, key: str) -> batatui.Action {
         let (moved, sel) = move_sel(d.agent_sel, key, snap.usage.agents.len())
         d.agent_sel = sel
         return if moved { .Redraw } else { .Continue }
+    }
+    if d.tab == 4 {
+        return .Continue
     }
     .Continue
 }
@@ -420,6 +468,7 @@ pub struct CardWin {
     pub used: f64,
     pub display: str,
     pub reset: Option<str>,
+    pub held_since: Option<str>,
 }
 
 pub struct QuotaCard {
@@ -482,6 +531,25 @@ fn provider_has_windowed_group(groups: Vec<QuotaGroup>, provider: str, name: str
     false
 }
 
+fn held_since_for(q: Option<Quota>, window_name: str) -> Option<str> {
+    match q {
+        .Some(quota) => {
+            for qw in quota.windows {
+                if qw.name != window_name { continue }
+                match qw.holds {
+                    .Some(h) => match h.since {
+                        .Some(s) => return .Some(s.clone()),
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
 pub fn quota_cards(snap: Snapshot) -> Vec<QuotaCard> {
     let out: Vec<QuotaCard> = []
     for g in snap.groups {
@@ -493,6 +561,7 @@ pub fn quota_cards(snap: Snapshot) -> Vec<QuotaCard> {
                 used: w.used ?? 0.0
                 display: w.display.clone() ?? ""
                 reset: w.resetsAt.clone()
+                held_since: held_since_for(q.clone(), w.window.clone())
             })
         }
         let plan = match q {
@@ -568,6 +637,35 @@ pub fn quota_cards(snap: Snapshot) -> Vec<QuotaCard> {
         }
     }
     out
+}
+
+/// Nominal spans accepted for paced forecasts. Month/credit windows are
+/// deliberately excluded, matching the reference tracker's rules.
+pub fn nominal_span_secs(window: str) -> i64 {
+    if window.starts_with("5 hours") { 5 * 3600 }
+    else if window == "Weekly" || window.starts_with("7 days") { 7 * 86400 }
+    else { -1 }
+}
+
+/// Linear pace projection for a quota window; Option.None means "no forecast".
+pub fn forecast_used(used: f64, reset: Option<str>, since: Option<str>, window: str, now: i64) -> Option<f64> {
+    if used <= 0.0 || used >= 100.0 { return .None }
+    if window.starts_with("Month") || window.starts_with("Credits") { return .None }
+    let .Some(reset_raw) = reset else { return .None }
+    let reset_ep = parse_epoch(reset_raw) ?? return .None
+    let since_ep: i64 = match since {
+        .Some(raw) => parse_epoch(raw) ?? return .None
+        .None => {
+            let span = nominal_span_secs(window)
+            if span <= 0 { return .None }
+            reset_ep - span
+        }
+    }
+    let left = reset_ep - now
+    let elapsed = now - since_ep
+    if left <= 0 || elapsed <= 0 || reset_ep <= since_ep { return .None }
+    let projected = used + (used / elapsed.to_f64()) * left.to_f64()
+    if projected > 100.0 { .Some(100.0) } else { .Some(projected) }
 }
 
 pub fn critical_windows(snap: Snapshot) -> u64 {

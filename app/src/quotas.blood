@@ -79,14 +79,24 @@ fn draw_window_line(mut b: batatui.Buffer, inner: batatui.Rect, y: u64, w: CardW
     let _ = b.write(batatui.rect(rx, y, reset_w, 1), pad_left(clip(reset_txt, reset_w), reset_w), batatui.fg(if w.used >= 80.0 { sev } else { faint() }))
 }
 
-fn draw_window_meta(mut b: batatui.Buffer, inner: batatui.Rect, y: u64, w: CardWin) {
+fn draw_window_meta(mut b: batatui.Buffer, inner: batatui.Rect, y: u64, w: CardWin, now: i64) {
     let line_text = "resets ${reset_stamp_opt(w.reset.clone())}".clone()
     if !w.display.is_empty() {
         line_text.push("  ·  ${w.display}")
     }
+    let forecast = forecast_used(w.used, w.reset.clone(), w.held_since.clone(), w.name.clone(), now)
+    match forecast {
+        .Some(p) => {
+            let p_txt = pct0(p)
+            line_text.push("  ·  projected ${p_txt} at reset (pace)")
+        }
+        .None => {
+            line_text.push("  ·  projected —")
+        }
+    }
     // Add context for windows with no reset timestamp.
     if w.reset is .None && w.display.is_empty() {
-        line_text = "rolling window  ·  no reset reported by gateway".clone()
+        line_text = "rolling window  ·  no reset reported by gateway  ·  projected —".clone()
     }
     let _ = b.write(batatui.rect(inner.x + 1, y, sub(inner.w, 1), 1), clip(line_text, sub(inner.w, 1)), batatui.fg(faint()))
 }
@@ -129,7 +139,7 @@ fn draw_quota_card(mut b: batatui.Buffer, area: batatui.Rect, card: QuotaCard, c
     for w in card.windows {
         draw_window_line(mut b, inner, y, w.clone(), now)
         if !compact {
-            draw_window_meta(mut b, inner, y + 1, w)
+            draw_window_meta(mut b, inner, y + 1, w, now)
             y += 2
         } else {
             // Compact card: a reset stamp is too wide, but credit display still fits on the line above.

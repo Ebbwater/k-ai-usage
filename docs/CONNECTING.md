@@ -69,9 +69,13 @@ KAIUSAGE_REMOTE_BIN=aiusage
 | `KAIUSAGE_SSH_TARGET` | SSH alias or `user@host` (default `kaiusage-tracker`) |
 | `KAIUSAGE_REMOTE_BIN` | `aiusage` command/path on the tracker host; `aiusage` resolves via remote `PATH`, falling back to `~/.local/bin/aiusage` |
 | `KAIUSAGE_REMOTE_COMMAND` | Single forced-command wrapper on the tracker host (restricted-key style); takes precedence over `KAIUSAGE_REMOTE_BIN` |
-| `KAIUSAGE_LOCAL_BIN` | Local `aiusage` path for `local` mode |
+| `KAIUSAGE_LOCAL_BIN` | Local tracker path for `local` mode; defaults to the bundled `scripts/local_aiusage.py` when unset/placeholder |
 | `KAIUSAGE_FIXTURE_DIR` | Directory holding `{today,week,month,all}.json` for `fixture` mode |
 | `KAIUSAGE_SSH_KEY` / `KAIUSAGE_SSH_PORT` / `KAIUSAGE_CONNECT_TIMEOUT` | Explicit SSH identity file, port, connect timeout |
+| `KAIUSAGE_HISTORY_ENABLED` | `1` opts in to the local history archive (default `0`; never written in `fixture`/`offline` modes) |
+| `KAIUSAGE_HISTORY_DIR` | Optional override for the history directory (default `$XDG_DATA_HOME/kaiusage/history/<label>` or `~/.local/share/...`) |
+| `KAIUSAGE_HISTORY_RETENTION_DAYS` | Days kept in the local history archive (default `90`, 1–3650) |
+| `KAIUSAGE_AUTO_REFRESH_SECS` | Auto-refresh interval in seconds for the live TUI (`0` = manual `R` only) |
 | `KAIUSAGE_CONFIG` | Profile path override (default `~/.config/kaiusage/kaiusage.env`) |
 | `KAIUSAGE_HELPER` / `KAIUSAGE_HOME` | Advanced: helper script / install root overrides used by the launcher |
 
@@ -155,9 +159,11 @@ arguments; it is quoted before being sent over SSH.
 ## 5. Local and fixture modes
 
 ```ini
-# local: tracker on this machine
+# local: tracker on this machine (bundled local_aiusage.py is the default)
 KAIUSAGE_MODE=local
-KAIUSAGE_LOCAL_BIN=~/.local/bin/aiusage
+KAIUSAGE_SOURCE_LABEL=this-host
+# KAIUSAGE_LOCAL_BIN=~/.local/kaiusage/scripts/local_aiusage.py
+# KAIUSAGE_LOCAL_BIN=~/.local/bin/aiusage   # if you have a native aiusage here
 
 # fixture: a captured data/ directory, no network at all
 KAIUSAGE_MODE=fixture
@@ -172,6 +178,81 @@ python3 scripts/live_snapshot.py --local             # merged JSON to stdout
 python3 scripts/live_snapshot.py --fixture data      # merged fixture JSON
 python3 tools/refresh_snapshot.py --local            # rebuild data/ + snapshot.blood locally
 ```
+
+## 5b. Local history, forecasts and auto-refresh (v2)
+
+History is **opt-in** and local to the reader:
+
+```ini
+KAIUSAGE_HISTORY_ENABLED=1
+# optional overrides
+# KAIUSAGE_HISTORY_DIR=~/.local/share/kaiusage/history/my-tracker
+# KAIUSAGE_HISTORY_RETENTION_DAYS=90
+# KAIUSAGE_AUTO_REFRESH_SECS=0
+```
+
+- Records are appended to `history.jsonl` under the history directory with mode
+  `0600` (directory `0700`), using a lock for concurrent TUI instances and
+  atomic rewrite for retention pruning. Each capture stores compact projected
+  daily/hourly series, totals and raw quota observations (provider, account
+  label, window, used/remaining, reset, `holds_since`).
+- Unlike the tracker fetch, this is a local write on the **reader** host. In
+  `local` mode the reader is the tracker host, so enabling history there writes
+  under that user's home directory. `fixture` and `offline` modes never write.
+- `5 HISTORY` loads the archive on demand from the live helper (`history\n`
+  command, framed as `{"kind":"history",...}`); headless/offline renders show
+  only an explanatory empty state. Gaps are rendered as `·`, never interpolated.
+- Quota cards show a linear-pace projection (`projected 92% at reset (pace)`)
+  using `holds.since` when present or the nominal 5h/7d span; `Month`, credit
+  windows, exhausted windows and windows without a start/reset show `—`.
+- The archive can be inspected/cleared without touching the tracker:
+  `kaiusage --history`, `kaiusage --history-clear [--force]` (or the same
+  flags on `scripts/live_snapshot.py`).
+- `KAIUSAGE_AUTO_REFRESH_SECS` makes the live TUI request one refresh at a time
+  through the existing helper pipe. Alerts are in-TUI status/attention-rail
+  notices, announced once per `(group, window, reset)` crossing; no webhooks or
+  desktop notifications.
+
+## 5c. Machine-agnostic local tracker (`local_aiusage.py`)
+
+For any machine with local agent/provider state, `local` mode can use the
+bundled local tracker (the default when `KAIUSAGE_LOCAL_BIN` is unset):
+
+```ini
+KAIUSAGE_MODE=local
+KAIUSAGE_SOURCE_LABEL=my-machine
+# optional: KAIUSAGE_LOCAL_BIN=/path/to/custom/aiusage
+```
+
+`scripts/local_aiusage.py` discovers sources automatically and never writes to
+the tracker host:
+
+- **Local magpie gateway first:** if `MAGPIE_GATEWAY` (default
+  `http://127.0.0.1:3425`) answers `/v1/magpie/usage` + `/v1/magpie/quotas`,
+  that is used as the primary source, covering every provider the gateway
+  routes (Codex, CommandCode, OpenCode Go, Anthropic, balances, ...). Set
+  `KAIUSAGE_LOCAL_GATEWAY_DISABLE=1` to force local-DB mode.
+- **Local agent state otherwise:** discovers OpenCode `opencode.db` under
+  `$XDG_DATA_HOME/opencode` / `~/.local/share/opencode`, Hermes `state.db` and
+  `auth.json` under `$HERMES_HOME` / `~/.hermes`, Claude credentials/account,
+  and Codex `auth.json`. OpenCode messages give per-call tokens/cost/timing;
+  Hermes `session_model_usage` gives per-session/model aggregates bucketed by
+  `last_seen`.
+- **Local quotas:** Anthropic OAuth (`~/.claude/.credentials.json`), Codex
+  ChatGPT usage (`~/.hermes/auth.json` or `~/.codex/auth.json`), and `agy`
+  (`agy usage --json`; Gemini Models weekly/5-hour limits) are fetched with
+  per-host caches; if a local gateway already reports that provider family,
+  the gateway entry wins. `AGY_BIN`, `AGY_SCOPE_FILE`, `AGY_CACHE_FILE`, and
+  `AGY_USAGE_DISABLE=1` override agy discovery/behavior.
+- **Differentiation:** every locally discovered account/quota user is prefixed
+  `<hostname>/<provider>/<identity>`, e.g. `node-a/codex/a1b2c3d4`,
+  `node-a/anthropic/<email>`, `node-a/opencode-go/<credential-label>`,
+  `node-a/opencode/magpie`. Hosts with different logins on the same provider
+  therefore never merge. Override the host label with `AIUSAGE_LOCAL_HOST`.
+
+Native `aiusage` can still be used with `KAIUSAGE_LOCAL_BIN=/path/to/aiusage`;
+keep separate profile files (selected with `KAIUSAGE_CONFIG=... kaiusage`) to
+switch between a local tracker and a remote tracker.
 
 ## 6. Keeping the Ebbwater mirror in sync
 
@@ -219,7 +300,9 @@ without changing anything; `--dry-run` prints the plan.
 | Restricted key gets a shell / full payload unexpectedly | The authorized_keys line must use `restrict,command="...kaiusage-source"`; reinstall with `scripts/install-source-host.sh` |
 | `aiusage binary not found` remotely | Set `KAIUSAGE_REMOTE_BIN` to the absolute path on the tracker, or `KAIUSAGE_SOURCE_BIN` on the tracker host for the wrapper |
 | Wrong display name in the header | Set `KAIUSAGE_SOURCE_LABEL` in the profile or environment |
-| Numbers look stale | Press `R` in the TUI, or `kaiusage doctor` to re-fetch; bundled snapshot age is shown in the footer |
+| Numbers look stale | Press `R` in the TUI (or set `KAIUSAGE_AUTO_REFRESH_SECS`), or `kaiusage doctor` to re-fetch; bundled snapshot age is shown in the footer |
+| History tab says disabled | Set `KAIUSAGE_HISTORY_ENABLED=1`, refresh the live dashboard, then open `5 HISTORY` |
+| History tab is empty in `--offline` | History is only read from the live helper on demand; start the dashboard without `--offline` |
 | `today` is all zeros | Usually just after local midnight on the tracker host; pick `30d` or refresh later — zero states are rendered explicitly |
 
 ## 9. Security model in one paragraph

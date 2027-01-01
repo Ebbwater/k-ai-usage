@@ -10,7 +10,7 @@ USAGE
 
 OPTIONS
   --period today|7d|30d|all            opening period (default: 30d)
-  --tab overview|models|quotas|agents  opening view (default: overview)
+  --tab overview|models|quotas|agents|history  opening view (default: overview)
   --metric calls|tokens|cost|errors    opening pulse metric (default: calls)
   --sort cost|calls|tokens|errors      model table sort (default: cost)
   --select N                           preselect row N in Models / Agents
@@ -18,11 +18,13 @@ OPTIONS
                                        (tab, backtab, up, down, left, right, enter, esc, space, or a character)
   --width W  --height H                headless frame size (default: 160 x 44)
   --offline                            interactive: use only the bundled snapshot
+  --history                            print the local history archive summary
+  --history-clear [--force]            delete the local history archive
   --doctor [--doctor-json]             validate the connection profile and fetch once
   -h, --help                           show this help
 
 KEYS
-  1-4 views · TAB / SHIFT-TAB cycle · ← → cycle views · P period · C chart metric
+  1-5 views · TAB / SHIFT-TAB cycle · ← → cycle views · P period · C chart metric
   S model sort · J/K or ↑/↓ select · G/g end/start · R refresh live · ? help · Q quit
 
 EXAMPLES
@@ -50,6 +52,9 @@ struct Cli {
     offline: bool = false
     doctor: bool = false
     doctor_json: bool = false
+    history: bool = false
+    history_clear: bool = false
+    history_force: bool = false
     show_help: bool = false
     width: u64 = 160
     height: u64 = 44
@@ -93,6 +98,9 @@ fn parse_args(args: Vec<str>) -> Cli {
         else if a == "--cells" { cli.cells = true; i += 1 }
         else if a == "--doctor" || a == "doctor" { cli.doctor = true; i += 1 }
         else if a == "--doctor-json" { cli.doctor = true; cli.doctor_json = true; i += 1 }
+        else if a == "--history" { cli.history = true; i += 1 }
+        else if a == "--history-clear" { cli.history_clear = true; i += 1 }
+        else if a == "--force" { cli.history_force = true; i += 1 }
         else if a == "--offline" || a == "--no-live" || a == "--snapshot" { cli.offline = true; i += 1 }
         else if a == "-h" || a == "--help" { cli.show_help = true; i += 1 }
         else if a == "--period" || a == "-p" {
@@ -215,6 +223,9 @@ fn fresh_dashboard(cli: Cli) -> Dashboard needs { std.sys.Env } {
     let d = Dashboard.bundled()
     let label = env_or("KAIUSAGE_SOURCE_LABEL".clone(), "".clone())
     if !label.is_empty() { d.source_host = label }
+    let auto_raw = env_or("KAIUSAGE_AUTO_REFRESH_SECS".clone(), "0".clone())
+    let auto_val = std.num.parse_u64(auto_raw.trim()) ?? 0
+    d.auto_refresh_secs = min(3600, auto_val)
     d.select_period(cli.period)
     d.tab = cli.tab
     d.metric = cli.metric
@@ -256,6 +267,7 @@ priv struct LiveApp {
     child: std.sys.IoChild
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     streaming: bool = true
+    since_refresh: u64 = 0
 }
 
 const FRAME_BEGIN: str = "@@KAI_BEGIN@@\n"
@@ -278,21 +290,27 @@ fn consume_frames(mut g: LiveApp) -> bool {
         let e_rel = rest.find(FRAME_END) ?? 0
         let body = rest[0..e_rel].clone()
         pos = body_start + e_rel + FRAME_END.len()
-        match decode_live(body.clone()) {
-            .Some(payload) => {
-                g.dash.apply_live(payload)
+        match decode_history(body.clone()) {
+            .Some(hist) => {
+                g.dash.apply_history(hist)
                 changed = true
             }
-            .None => {
-                let msg = try {
-                    let bad = std.json.decode<FrameError>(body.clone())?
-                    if bad.error.is_empty() { "Live helper returned an unexpected payload".clone() }
-                    else { "Refresh failed: ${clip(bad.error, 84)}" }
-                } catch {
-                    std.json.Bad { .. } => "Live helper returned malformed JSON".clone()
+            .None => match decode_live(body.clone()) {
+                .Some(payload) => {
+                    g.dash.apply_live(payload)
+                    changed = true
                 }
-                g.dash.mark_error(msg)
-                changed = true
+                .None => {
+                    let msg = try {
+                        let bad = std.json.decode<FrameError>(body.clone())?
+                        if bad.error.is_empty() { "Live helper returned an unexpected payload".clone() }
+                        else { "Refresh failed: ${clip(bad.error, 84)}" }
+                    } catch {
+                        std.json.Bad { .. } => "Live helper returned malformed JSON".clone()
+                    }
+                    g.dash.mark_error(msg)
+                    changed = true
+                }
             }
         }
     }
@@ -316,10 +334,13 @@ impl batatui.Application for LiveApp {
         let _ = area
         if event is .Tick {
             if !g.streaming { return if g.dash.refreshing { .Redraw } else { .Continue } }
-            let size = g.child.read_stdout_within(mut g.bytes, 0) catch {
+            let (size, timed_out) = try {
+                let n = g.child.read_stdout_within(mut g.bytes, 0)?
+                (n, false)
+            } catch {
                 std.sys.IoError { kind: .TimedOut, .. } => {
                     if g.dash.refreshing { g.dash.heartbeat += 1; return .Redraw }
-                    return .Continue
+                    (0u64, true)
                 }
                 std.sys.IoError { .. } => {
                     g.streaming = false
@@ -329,8 +350,9 @@ impl batatui.Application for LiveApp {
                     return .Redraw
                 }
             }
-            let changed = consume_frames(mut g)
-            if size == 0 && g.streaming {
+            let changed = if timed_out { false } else { consume_frames(mut g) }
+            if changed { g.since_refresh = 0 }
+            if !timed_out && size == 0 && g.streaming {
                 g.streaming = false
                 if g.dash.refreshing {
                     g.dash.stream_ok = false
@@ -342,6 +364,42 @@ impl batatui.Application for LiveApp {
             }
             if g.dash.refreshing { g.dash.heartbeat += 1; return .Redraw }
             if changed { return .Redraw }
+            // Auto-refresh keeps the existing stdin/stdout helper contract:
+            // one refresh request at a time, never concurrently.
+            if g.streaming && g.dash.live && g.dash.auto_refresh_secs > 0 {
+                g.since_refresh += 1
+                if g.since_refresh >= g.dash.auto_refresh_secs * 4 {
+                    let request = std.bytes.of_str("refresh\n")
+                    g.child.write_all(request) catch {
+                        std.sys.IoError { .. } => {
+                            g.dash.stream_ok = false
+                            g.dash.set_status("Could not send the refresh request to the helper", 2)
+                            return .Redraw
+                        }
+                    }
+                    g.dash.refreshing = true
+                    g.since_refresh = 0
+                    g.dash.heartbeat += 1
+                    g.dash.set_status("Refreshing snapshot from ${g.dash.source_host}…", 0)
+                    return .Redraw
+                }
+            }
+            // History loads lazily when the History tab needs it.
+            if g.streaming && g.dash.tab == 4 && !g.dash.history_loading
+                && (!g.dash.history_loaded || g.dash.history_stale) {
+                let request = std.bytes.of_str("history\n")
+                g.child.write_all(request) catch {
+                    std.sys.IoError { .. } => {
+                        g.dash.stream_ok = false
+                        g.dash.set_status("Could not request history from the helper", 2)
+                        return .Redraw
+                    }
+                }
+                g.dash.history_loading = true
+                g.dash.heartbeat += 1
+                g.dash.set_status("Loading local history…", 0)
+                return .Redraw
+            }
             return .Continue
         }
         let .Key(key) = event else { return .Continue }
@@ -360,6 +418,8 @@ impl batatui.Application for LiveApp {
                 }
             }
             g.dash.refreshing = true
+            g.dash.history_loading = false
+            g.since_refresh = 0
             g.dash.heartbeat += 1
             g.dash.set_status("Refreshing snapshot from ${g.dash.source_host}…", 0)
             return .Redraw
@@ -455,7 +515,39 @@ fn run_doctor(cli: Cli) -> () needs { std.sys.Process, std.sys.Env, std.sys.Stdi
     if outcome != 0 { std.os.exit(outcome) }
 }
 
+fn run_helper_flag(flag: str, force: bool) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let cmd = std.sys.command("python3")
+    cmd.args = [helper_path(), flag.clone()]
+    if force { cmd.args.push("--force") }
+    let outcome = try {
+        let output = std.sys.Process.run(cmd)?
+        std.sys.Stdio.write_out(output.stdout) ?? ()
+        if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+        0u8
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stdout.is_empty() { std.sys.Stdio.write_out(output.stdout) ?? () }
+            if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+            1u8
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("kaiusage history: could not start the helper at ${helper_path()}")
+            1u8
+        }
+    }
+    if outcome != 0 { std.os.exit(outcome) }
+}
+
 fn run(args: Vec<str>) -> () needs { std.sys.Tty, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if args.len() > 0 && args[0] == "history" {
+        let force = args.len() > 2 && args[2] == "--force" || args.len() > 1 && args[1] == "--force"
+        if args.len() > 1 && args[1] == "clear" {
+            run_helper_flag("--history-clear".clone(), force)
+        } else {
+            run_helper_flag("--history".clone(), false)
+        }
+        return
+    }
     let cli = parse_args(args)
     if !cli.error.is_empty() {
         std.sys.Stdio.write_out("kaiusage: ${cli.error}\nRun ./kaiusage --help for usage.\n")?
@@ -467,6 +559,14 @@ fn run(args: Vec<str>) -> () needs { std.sys.Tty, std.sys.Stdio, std.os.Libc, st
     }
     if cli.doctor {
         run_doctor(cli)
+        return
+    }
+    if cli.history_clear {
+        run_helper_flag("--history-clear".clone(), cli.history_force)
+        return
+    }
+    if cli.history {
+        run_helper_flag("--history".clone(), false)
         return
     }
     if cli.plain || cli.cells {

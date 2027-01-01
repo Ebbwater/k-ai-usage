@@ -14,6 +14,7 @@ pub fn draw_dashboard(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, n
         1 => draw_models(mut b, content, d, now)
         2 => draw_quotas(mut b, content, d, now)
         3 => draw_agents(mut b, content, d, now)
+        4 => draw_history(mut b, content, d, now)
         _ => draw_overview(mut b, content, d, now)
     }
     if d.overlay != 0 {

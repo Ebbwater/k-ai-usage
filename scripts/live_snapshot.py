@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -44,6 +46,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -65,6 +69,9 @@ DEFAULTS: dict[str, str] = {
     "KAIUSAGE_SSH_KEY": "",
     "KAIUSAGE_SSH_PORT": "",
     "KAIUSAGE_CONNECT_TIMEOUT": "6",
+    "KAIUSAGE_HISTORY_ENABLED": "0",
+    "KAIUSAGE_HISTORY_DIR": "",
+    "KAIUSAGE_HISTORY_RETENTION_DAYS": "90",
 }
 
 
@@ -80,6 +87,9 @@ class Profile:
     ssh_key: str = ""
     ssh_port: str = ""
     connect_timeout: int = 6
+    history_enabled: bool = False
+    history_dir: str = ""
+    history_retention_days: int = 90
     config_path: str = ""
     config_exists: bool = False
     sources: dict[str, str] = field(default_factory=dict)
@@ -166,6 +176,22 @@ def load_profile(cli_overrides: dict[str, str] | None = None, config_arg: str = 
             raise ValueError("KAIUSAGE_SSH_PORT must be between 1 and 65535")
         port = str(port_n)
 
+    hist_raw = values["KAIUSAGE_HISTORY_ENABLED"].strip().lower()
+    if hist_raw in {"1", "true", "yes", "on"}:
+        history_enabled = True
+    elif hist_raw in {"", "0", "false", "no", "off"}:
+        history_enabled = False
+    else:
+        raise ValueError(f"KAIUSAGE_HISTORY_ENABLED must be 0 or 1 (got {values['KAIUSAGE_HISTORY_ENABLED']!r})")
+
+    retention_raw = values["KAIUSAGE_HISTORY_RETENTION_DAYS"].strip() or "90"
+    try:
+        retention = int(retention_raw)
+    except ValueError as exc:
+        raise ValueError(f"KAIUSAGE_HISTORY_RETENTION_DAYS must be an integer (got {retention_raw!r})") from exc
+    if not (1 <= retention <= 3650):
+        raise ValueError("KAIUSAGE_HISTORY_RETENTION_DAYS must be between 1 and 3650")
+
     profile = Profile(
         mode=mode,
         ssh_target=values["KAIUSAGE_SSH_TARGET"].strip(),
@@ -177,6 +203,9 @@ def load_profile(cli_overrides: dict[str, str] | None = None, config_arg: str = 
         ssh_key=values["KAIUSAGE_SSH_KEY"].strip(),
         ssh_port=port,
         connect_timeout=timeout,
+        history_enabled=history_enabled,
+        history_dir=values["KAIUSAGE_HISTORY_DIR"].strip(),
+        history_retention_days=retention,
         config_path=str(config_path),
         config_exists=config_path.exists(),
         sources=sources,
@@ -212,6 +241,337 @@ def derive_source_label(profile: Profile) -> str:
     return sanitize_label(alias) or "remote-host"
 
 
+# ---------------------------------------------------------------- history --
+# Local, opt-in, per-source history. The tracker host is never written to;
+# records live under the reader's XDG data directory (or KAIUSAGE_HISTORY_DIR).
+
+HISTORY_SCHEMA_VERSION = 1
+HISTORY_SERIES_FIELDS = (
+    "calls", "errors", "retried", "input", "output", "cache_read", "cache_write",
+    "reasoning", "cost", "unpriced", "timed", "ttft_ms", "decode_ms", "decode_out", "decode_n",
+)
+HISTORY_TOTAL_FIELDS = (
+    "calls", "errors", "retried", "input", "output", "cache_read", "cache_write",
+    "reasoning", "cost", "unpriced", "timed", "ttft_ms", "decode_ms", "decode_out", "decode_n",
+)
+
+
+def history_enabled_for(profile: Profile) -> bool:
+    return profile.history_enabled and profile.mode in {"ssh", "local"}
+
+
+def history_dir_for(profile: Profile) -> Path:
+    if profile.history_dir:
+        return Path(profile.history_dir).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    label = sanitize_label(derive_source_label(profile)) or "tracker"
+    return base / "kaiusage" / "history" / label
+
+
+def _iso_epoch(raw: str) -> float | None:
+    if not raw:
+        return None
+    try:
+        return dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _number(value, default=0):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+
+
+def _compact_period(snapshot: dict) -> dict:
+    usage = snapshot.get("usage") if isinstance(snapshot, dict) else {}
+    usage = usage if isinstance(usage, dict) else {}
+    series = []
+    for point in usage.get("series") or []:
+        if not isinstance(point, dict):
+            continue
+        row = {"time": str(point.get("time") or ""), "label": str(point.get("label") or "")}
+        for key in HISTORY_SERIES_FIELDS:
+            row[key] = _number(point.get(key), 0.0 if key == "cost" else 0)
+        series.append(row)
+    totals = {key: _number(usage.get(key), 0.0 if key == "cost" else 0) for key in HISTORY_TOTAL_FIELDS}
+    return {
+        "period": str(usage.get("period") or ""),
+        "since": str(usage.get("since") or ""),
+        "bucket": str(usage.get("bucket") or ""),
+        "series": series,
+        "totals": totals,
+    }
+
+
+def _compact_quotas(snapshot: dict) -> list[dict]:
+    out: list[dict] = []
+    quotas = snapshot.get("quotas") if isinstance(snapshot, dict) else []
+    for quota in quotas or []:
+        if not isinstance(quota, dict):
+            continue
+        for window in quota.get("windows") or []:
+            if not isinstance(window, dict):
+                continue
+            holds = window.get("holds") if isinstance(window.get("holds"), dict) else {}
+            out.append({
+                "provider": str(quota.get("provider") or ""),
+                "name": str(quota.get("name") or ""),
+                "user": quota.get("user"),
+                "plan": quota.get("plan"),
+                "kind": quota.get("kind"),
+                "window": str(window.get("name") or ""),
+                "used": window.get("used"),
+                "remaining": window.get("remaining"),
+                "resetsAt": window.get("resetsAt"),
+                "display": window.get("display"),
+                "holds_since": holds.get("since"),
+            })
+    return out
+
+
+def history_record(payload: dict) -> dict:
+    periods = payload.get("periods") if isinstance(payload.get("periods"), dict) else {}
+    compact = {key: _compact_period(periods.get(key, {})) for key in ("today", "week", "month", "all")}
+    quota_source = periods.get("month") or periods.get("today") or {}
+    return {
+        "schema_version": HISTORY_SCHEMA_VERSION,
+        "captured_at": str(payload.get("captured_at") or ""),
+        "source_label": str(payload.get("source_host") or ""),
+        "periods": compact,
+        "quotas": _compact_quotas(quota_source),
+    }
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _history_lock(history_dir: Path):
+    _ensure_private_dir(history_dir)
+    lock_path = history_dir / ".lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_records(path: Path) -> tuple[list[dict], int]:
+    records: list[dict] = []
+    corrupt = 0
+    if not path.exists():
+        return records, corrupt
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    corrupt += 1
+                    continue
+                if isinstance(obj, dict) and obj.get("schema_version") == HISTORY_SCHEMA_VERSION:
+                    records.append(obj)
+                else:
+                    corrupt += 1
+    except OSError:
+        pass
+    return records, corrupt
+
+
+def compact_history_file(path: Path, retention_days: int, now: float | None = None) -> tuple[int, int]:
+    """Rewrite a history file atomically, dropping stale/corrupt lines.
+
+    Called while holding the history lock. Returns (kept, dropped).
+    """
+    now_ts = time.time() if now is None else now
+    cutoff = now_ts - retention_days * 86400
+    records, corrupt = _read_records(path)
+    kept: list[dict] = []
+    dropped = corrupt
+    for record in records:
+        captured = _iso_epoch(str(record.get("captured_at") or ""))
+        if captured is None or captured >= cutoff:
+            kept.append(record)
+        else:
+            dropped += 1
+    if path.exists():
+        fd, tmp_name = tempfile.mkstemp(prefix=".history-", suffix=".tmp", dir=str(path.parent))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                for record in kept:
+                    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            os.replace(tmp_name, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return len(kept), dropped
+
+
+def append_history(profile: Profile, payload: dict, now: float | None = None) -> Path | None:
+    if not history_enabled_for(profile):
+        return None
+    history_dir = history_dir_for(profile)
+    path = history_dir / "history.jsonl"
+    line = json.dumps(history_record(payload), ensure_ascii=False, separators=(",", ":"))
+    now_ts = time.time() if now is None else now
+    with _history_lock(history_dir):
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        try:
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        finally:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        marker = history_dir / ".last_prune"
+        last_prune = 0.0
+        try:
+            last_prune = float(marker.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pass
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if now_ts - last_prune >= 3600 or size > 1_000_000:
+            compact_history_file(path, profile.history_retention_days, now_ts)
+            try:
+                marker.write_text(f"{now_ts:.0f}\n", encoding="utf-8")
+                os.chmod(marker, 0o600)
+            except OSError:
+                pass
+    return path
+
+
+def history_payload(profile: Profile, now: float | None = None) -> dict:
+    enabled = history_enabled_for(profile)
+    base = {
+        "kind": "history",
+        "enabled": enabled,
+        "source_label": derive_source_label(profile),
+        "captures": 0,
+        "days": 0,
+        "retention_days": profile.history_retention_days,
+        "first_captured_at": "",
+        "last_captured_at": "",
+        "series": [],
+        "skipped_lines": 0,
+        "note": "",
+    }
+    if not enabled:
+        base["note"] = "History is disabled. Set KAIUSAGE_HISTORY_ENABLED=1 in the profile, then refresh."
+        return base
+    path = history_dir_for(profile) / "history.jsonl"
+    records, corrupt = _read_records(path)
+    base["skipped_lines"] = corrupt
+    now_ts = time.time() if now is None else now
+    cutoff = now_ts - profile.history_retention_days * 86400
+    valid: list[tuple[float, dict]] = []
+    for record in records:
+        captured = _iso_epoch(str(record.get("captured_at") or ""))
+        if captured is not None and captured < cutoff:
+            continue
+        valid.append((captured if captured is not None else 0.0, record))
+    captures = {str(rec.get("captured_at") or "") for _, rec in valid if rec.get("captured_at")}
+    base["captures"] = len(captures)
+    if valid:
+        stamps = sorted(str(rec.get("captured_at") or "") for _, rec in valid if rec.get("captured_at"))
+        if stamps:
+            base["first_captured_at"] = stamps[0]
+            base["last_captured_at"] = stamps[-1]
+    daily: dict[str, tuple[float, dict]] = {}
+    for captured_ep, rec in valid:
+        periods = rec.get("periods") if isinstance(rec.get("periods"), dict) else {}
+        for per in periods.values():
+            if not isinstance(per, dict) or per.get("bucket") != "day":
+                continue
+            for point in per.get("series") or []:
+                if not isinstance(point, dict):
+                    continue
+                t = str(point.get("time") or "")
+                if len(t) < 10:
+                    continue
+                day = t[:10]
+                previous = daily.get(day)
+                if previous is None or captured_ep >= previous[0]:
+                    daily[day] = (captured_ep, point)
+    base["days"] = len(daily)
+    if daily:
+        try:
+            first = dt.date.fromisoformat(min(daily))
+            last = dt.date.fromisoformat(max(daily))
+        except ValueError:
+            first = last = None
+        series = []
+        if first and last:
+            cursor = first
+            while cursor <= last:
+                key = cursor.isoformat()
+                point = daily.get(key, (0.0, None))[1]
+                present = point is not None
+                point = point or {}
+                series.append({
+                    "label": str(point.get("label") or key[5:]),
+                    "time": key,
+                    "present": present,
+                    "calls": _number(point.get("calls"), 0),
+                    "errors": _number(point.get("errors"), 0),
+                    "input": _number(point.get("input"), 0),
+                    "output": _number(point.get("output"), 0),
+                    "cost": _number(point.get("cost"), 0.0),
+                    "retried": _number(point.get("retried"), 0),
+                    "timed": _number(point.get("timed"), 0),
+                })
+                cursor += dt.timedelta(days=1)
+        base["series"] = series
+        base["note"] = "Daily buckets from archived 7d/30d rollups; gaps are shown as ·."
+    return base
+
+
+def clear_history(profile: Profile) -> dict:
+    history_dir = history_dir_for(profile)
+    removed = 0
+    for name in ("history.jsonl", ".lock", ".last_prune"):
+        path = history_dir / name
+        try:
+            if path.exists():
+                path.unlink()
+                removed += 1
+        except OSError:
+            pass
+    try:
+        if history_dir.exists() and not any(history_dir.iterdir()):
+            history_dir.rmdir()
+    except OSError:
+        pass
+    return {"history_dir": str(history_dir), "removed": removed}
+
+
 def profile_as_dict(profile: Profile) -> dict:
     return {
         "mode": profile.mode,
@@ -224,6 +584,9 @@ def profile_as_dict(profile: Profile) -> dict:
         "remote_command": profile.remote_command,
         "local_bin": profile.local_bin,
         "fixture_dir": profile.fixture_dir,
+        "history_enabled": profile.history_enabled,
+        "history_dir": str(history_dir_for(profile)) if profile.history_dir else profile.history_dir,
+        "history_retention_days": profile.history_retention_days,
         "config_path": profile.config_path,
         "config_exists": profile.config_exists,
         "sources": profile.sources,
@@ -247,8 +610,25 @@ def _run_period(argv: list[str]) -> dict:
     return json.loads(run(argv, timeout=60))
 
 
-def fetch_local(profile: Profile) -> dict:
+def resolve_local_bin(profile: Profile) -> str:
+    """Resolve KAIUSAGE_LOCAL_BIN, falling back to the bundled local tracker when
+    the configured value is only the default ~/.local/bin/aiusage placeholder."""
     binary = os.path.expanduser(profile.local_bin)
+    resolved = ""
+    if "/" in binary:
+        if os.path.exists(binary):
+            resolved = binary
+    else:
+        resolved = shutil.which(binary) or ""
+    if not resolved and profile.sources.get("KAIUSAGE_LOCAL_BIN") == "default":
+        bundled = ROOT / "scripts" / "local_aiusage.py"
+        if bundled.exists():
+            resolved = str(bundled)
+    return resolved or binary
+
+
+def fetch_local(profile: Profile) -> dict:
+    binary = resolve_local_bin(profile)
     if "/" not in binary:
         found = shutil.which(binary)
         if not found:
@@ -358,11 +738,24 @@ def emit_frame(obj: dict) -> None:
 
 
 def serve(profile: Profile) -> int:
+    command = "refresh"
     while True:
-        try:
-            emit_frame(build_payload(profile))
-        except Exception as exc:  # noqa: BLE001 - shown in the TUI status line
-            emit_frame({"error": " ".join(str(exc).split())[:360]})
+        if command == "history":
+            try:
+                emit_frame(history_payload(profile))
+            except Exception as exc:  # noqa: BLE001 - shown in the TUI status line
+                emit_frame({"error": " ".join(str(exc).split())[:360]})
+        else:
+            try:
+                payload = build_payload(profile)
+                if profile.history_enabled:
+                    try:
+                        append_history(profile, payload)
+                    except Exception as exc:  # noqa: BLE001 - history is best-effort and local
+                        print(f"kaiusage history: {' '.join(str(exc).split())[:200]}", file=sys.stderr)
+                emit_frame(payload)
+            except Exception as exc:  # noqa: BLE001 - shown in the TUI status line
+                emit_frame({"error": " ".join(str(exc).split())[:360]})
         try:
             line = sys.stdin.readline()
         except KeyboardInterrupt:
@@ -373,6 +766,7 @@ def serve(profile: Profile) -> int:
             line = sys.stdin.readline()
             if not line:
                 return 0
+        command = "history" if line.strip().lower() == "history" else "refresh"
 
 
 def _check(name: str, ok: bool, detail: str) -> dict:
@@ -396,9 +790,9 @@ def run_doctor(profile: Profile) -> tuple[bool, dict]:
             if ssh:
                 payload = build_payload(profile)
         elif profile.mode == "local":
-            binary = os.path.expanduser(profile.local_bin)
+            binary = resolve_local_bin(profile)
             found = shutil.which(binary) if "/" not in binary else (binary if os.access(binary, os.X_OK) else None)
-            checks.append(_check("local aiusage", bool(found), str(found or binary)))
+            checks.append(_check("local tracker", bool(found), str(found or binary)))
             if found:
                 payload = build_payload(profile)
         elif profile.mode == "fixture":
@@ -420,6 +814,12 @@ def run_doctor(profile: Profile) -> tuple[bool, dict]:
         ))
     elif profile.mode != "offline":
         checks.append(_check("fetch", False, fetch_error or "fetch did not run"))
+    checks.append(_check(
+        "history",
+        True,
+        f"{'enabled' if history_enabled_for(profile) else 'disabled'} (read-only check; "
+        f"dir={history_dir_for(profile)})",
+    ))
     report = {"profile": profile_as_dict(profile), "checks": checks, "ok": all(c["status"] == "ok" for c in checks)}
     return report["ok"], report
 
@@ -470,6 +870,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--doctor", action="store_true", help="validate the profile and try one fetch")
     ap.add_argument("--doctor-json", action="store_true", help="doctor report as JSON")
     ap.add_argument("--print-config", action="store_true", help="print the effective profile as JSON and exit")
+    ap.add_argument("--history", action="store_true", help="print local history summary and exit")
+    ap.add_argument("--history-clear", action="store_true", help="delete the local history archive")
+    ap.add_argument("--force", action="store_true", help="with --history-clear: skip the confirmation prompt")
     args = ap.parse_args(argv)
 
     try:
@@ -491,6 +894,29 @@ def main(argv: list[str]) -> int:
                 print(f"{mark}  {item['name']}: {item['detail']}")
             print("doctor: ok" if ok else "doctor: FAILED — see docs/CONNECTING.md")
         return 0 if ok else 1
+    if args.history_clear:
+        target = history_dir_for(profile)
+        if not args.force:
+            try:
+                answer = input(f"Delete local history archive at {target}? [y/N] ")
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("history clear cancelled")
+                return 1
+        removed = clear_history(profile)
+        print(f"history cleared: {removed['history_dir']} ({removed['removed']} file(s) removed)")
+        return 0
+    if args.history:
+        summary = history_payload(profile)
+        print(f"history: {'enabled' if summary['enabled'] else 'disabled'} source={summary['source_label']} "
+              f"dir={history_dir_for(profile)}")
+        print(f"captures={summary['captures']} days={summary['days']} retention={summary['retention_days']}d "
+              f"range={summary['first_captured_at'] or '—'} .. {summary['last_captured_at'] or '—'} "
+              f"skipped_lines={summary['skipped_lines']}")
+        if summary["note"]:
+            print(summary["note"])
+        return 0
     if args.serve:
         return serve(profile)
     try:

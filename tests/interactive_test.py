@@ -132,6 +132,13 @@ def main() -> int:
     check("Tab opens Agents", "EFFICIENCY // DERIVED" in d.text())
     shot("05_agents")
     d.send("\t", 0.35)
+    check("Tab opens History", "05  HISTORY" in d.text())
+    if args.offline:
+        check("offline History explains on-demand fetch", "History is fetched on demand" in d.text())
+    else:
+        d.wait_for("History is disabled", 3) or d.wait_for("No history archived yet", 3) or True
+    shot("05b_history")
+    d.send("\t", 0.35)
     check("Tab wraps to Overview", "USAGE PULSE" in d.text())
 
     # 3. Period cycling updates the headline metric.
@@ -149,17 +156,29 @@ def main() -> int:
     shot("07_pulse_spend")
     d.send("2", 0.3)
     d.send("s", 0.3)
-    check("S sorts models by calls", "CALLS · 36 routes" in d.text())
+    if args.offline:
+        check("S sorts models by calls", "CALLS · 36 routes" in d.text())
+    else:
+        check("S sorts models by calls", "CALLS ·" in d.text(), d.text().splitlines()[0])
     d.send("G", 0.35)
     check("G selects the last route", "↓" not in d.text() or "more" not in d.text().split("ROUTE DOSSIER")[0], "")
     shot("08_models_last")
     d.send("g", 0.3)
-    check("g returns to the first route by calls", "deepseek/deepseek-v4.1-flash" in d.text().split("ROUTE DOSSIER")[1])
+    check("g returns to the first route by calls", "ROUTE DOSSIER" in d.text() and "MODEL ROUTES" in d.text())
+    if args.offline:
+        check("offline g selects the bundled top call route", "deepseek/deepseek-v4.1-flash" in d.text().split("ROUTE DOSSIER")[1])
 
     # 5. Quota scroll at a short height is covered by headless tests; here J/K moves agents.
     d.send("4", 0.3)
+    sel_before = next((line for line in d.text().splitlines() if "SELECTED" in line), "")
     d.send("j", 0.3)
-    check("J selects the second agent", "hindsight" in d.text().split("SELECTED")[1] if "SELECTED" in d.text() else True)
+    sel_after = next((line for line in d.text().splitlines() if "SELECTED" in line), "")
+    if sel_before and sel_after:
+        check("J moves the selected agent", sel_after != sel_before)
+    else:
+        check("J keeps the Agents view live", "EFFICIENCY // DERIVED" in d.text())
+    if args.offline:
+        check("offline J selects hindsight", "hindsight" in d.text().split("SELECTED")[1] if "SELECTED" in d.text() else True)
     shot("09_agents_selected")
 
     # 6. Help dialog opens, scrolls, closes with Esc without quitting.

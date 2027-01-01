@@ -1,5 +1,7 @@
 SHELL := /bin/sh
-BLOOD ?= $(HOME)/.blood/bin/blood
+# Prefer the pinned 0.0.19 toolchain when present; 0.0.29+ currently rejects
+# vendor/batatui's root std.sys.Host provide (see README Known boundaries).
+BLOOD ?= $(shell if [ -x "$(HOME)/.blood/toolchains/v0.0.19/blood" ]; then echo "$(HOME)/.blood/toolchains/v0.0.19/blood"; else echo "$(HOME)/.blood/bin/blood"; fi)
 BLOOD_PATH := PATH="$(HOME)/.blood/bin:$$PATH"
 
 .PHONY: all build check test lint verify refresh snapshot screenshots interactive interactive-offline live-check install doctor herdr-pin source-host dist clean
@@ -22,6 +24,8 @@ lint:
 verify: check test build
 	python3 tests/cli_test.py
 	python3 tests/test_connection.py
+	python3 tests/test_history.py
+	python3 tests/test_local_aiusage.py
 	python3 tests/interactive_test.py --offline
 	python3 tests/interactive_test.py
 

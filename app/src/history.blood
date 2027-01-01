@@ -1,0 +1,160 @@
+namespace kaiusage
+
+// History view: local archived daily usage, rendered with explicit gap marks.
+// Data arrives on demand from the live helper as a {"kind":"history"} frame.
+
+fn hist_date(raw: str) -> str {
+    if raw.len() >= 10 { raw[0..10].clone() } else { raw.clone() }
+}
+
+fn hist_bar_symbol(frac: f64) -> str {
+    let n = (frac * 8.0 + 0.5).to_u64()
+    match n { 0 => " ", 1 => "▁", 2 => "▂", 3 => "▃", 4 => "▄", 5 => "▅", 6 => "▆", 7 => "▇", _ => "█" }
+}
+
+fn history_state_panel(mut b: batatui.Buffer, area: batatui.Rect, title: str, message: str, note: str) {
+    let inner = panel(mut b, area, "05", title, sky(), "", false)
+    if inner.w < 12 || inner.h == 0 { return }
+    let _ = b.write(inner.row(0), clip(message, inner.w), batatui.fg(text()))
+    if inner.h >= 2 && !note.is_empty() {
+        let _ = b.write(inner.row(1), clip(note, inner.w), batatui.fg(muted()))
+    }
+}
+
+fn draw_history_chart(mut b: batatui.Buffer, area: batatui.Rect, hdata: HistoryPayload) {
+    let points = hdata.series.clone()
+    let right = "${points.len()} days · ${hdata.captures} captures"
+    let inner = panel(mut b, area, "06", "ARCHIVED DAILY USAGE", sky(), right, false)
+    if inner.w < 12 || inner.h < 3 { return }
+    if points.is_empty() {
+        let _ = b.write(inner.row(0), "No daily buckets archived yet.", batatui.fg(muted()))
+        return
+    }
+    let n = points.len()
+    let peak: u64 = 0
+    let total: u64 = 0
+    let gaps: u64 = 0
+    for p in points.clone() {
+        if p.present {
+            if p.calls > peak { peak = p.calls }
+            total += p.calls
+        } else {
+            gaps += 1
+        }
+    }
+    let header_rows: u64 = if inner.h >= 5 { 1 } else { 0 }
+    let label_rows: u64 = if inner.h >= 3 { 1 } else { 0 }
+    let plot_top = inner.y + header_rows
+    let label_y = sub(inner.bottom(), 1)
+    let plot_bottom = sub(label_y, 1)
+    if plot_bottom < plot_top {
+        let _ = b.write(inner.row(0), "not enough height for the history chart", batatui.fg(faint()))
+        return
+    }
+    let chart_h = plot_bottom - plot_top + 1
+    if header_rows > 0 {
+        let head = "PEAK ${human(peak)} calls  ·  TOTAL ${human(total)} calls  ·  ${hdata.days} captured days  ·  ${gaps} gap(s) · daily buckets"
+        let _ = b.write(inner.row(0), clip(head, inner.w), batatui.fg(muted()))
+    }
+    // Baseline.
+    let _ = b.write(batatui.rect(inner.x, plot_bottom, inner.w, 1), batatui.repeat("┄", inner.w), batatui.fg(ghost()))
+    let cols = min(n, inner.w)
+    if cols == 0 { return }
+    let start_x = inner.x + sub(inner.w, cols) / 2
+    let ticks_per_cell = chart_h * 8
+    for c in 0..cols {
+        let from = c * n / cols
+        let to = (c + 1) * n / cols
+        if to <= from { continue }
+        let calls: u64 = 0
+        let present = false
+        for i in from..to {
+            let p = points[i].clone()
+            if p.present {
+                present = true
+                calls += p.calls
+            }
+        }
+        let x = start_x + c
+        if !present {
+            b.set(x, plot_bottom, "·", batatui.fg(muted()))
+            continue
+        }
+        if calls == 0 || peak == 0 { continue }
+        let ticks = (calls.to_f64() / peak.to_f64() * ticks_per_cell.to_f64() + 0.5).to_u64()
+        if ticks == 0 { continue }
+        for r in 0..chart_h {
+            let base = r * 8
+            let top_y = plot_bottom - r
+            if ticks >= base + 8 {
+                b.set(x, top_y, "█", batatui.Style { fg: sky(), add: BOLD })
+            } else if ticks > base {
+                let frac = (ticks - base).to_f64() / 8.0
+                b.set(x, top_y, hist_bar_symbol(frac), batatui.Style { fg: sky(), add: BOLD })
+                break
+            } else {
+                break
+            }
+        }
+    }
+    if label_rows > 0 {
+        let first = points[0].label.clone()
+        let last = points[n - 1].label.clone()
+        let fw = batatui.width(first)
+        let lw = batatui.width(last)
+        let _ = b.write(batatui.rect(inner.x, label_y, min(fw, inner.w), 1), first, batatui.fg(faint()))
+        if inner.w >= fw + lw + 4 {
+            let _ = b.write(batatui.rect(sub(inner.right(), lw), label_y, lw, 1), last, batatui.fg(muted()))
+        }
+        let note = if gaps > 0 { "· = missing day (gap)" } else { "no gaps in range" }
+        let nw = batatui.width(note)
+        if inner.w >= fw + lw + nw + 8 {
+            let nx = inner.x + (inner.w - nw) / 2
+            let _ = b.write(batatui.rect(nx, label_y, nw, 1), note, batatui.fg(if gaps > 0 { amber() } else { faint() }))
+        }
+    }
+}
+
+pub fn draw_history(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now: i64) {
+    let _ = now
+    if area.w < 20 || area.h < 6 { return }
+    let hdata = d.history.clone()
+    if !d.history_loaded {
+        if d.history_loading {
+            history_state_panel(mut b, area, "HISTORY", "Loading history from the live helper…", "Local archive only; nothing is sent to the tracker host.")
+        } else {
+            history_state_panel(mut b, area, "HISTORY", "History is fetched on demand in the live dashboard (press 5).", "Offline and headless renders do not read the local archive.")
+        }
+        return
+    }
+    if !hdata.enabled {
+        history_state_panel(mut b, area, "HISTORY", "History is disabled.", hdata.note.clone())
+        return
+    }
+    if hdata.captures == 0 {
+        history_state_panel(mut b, area, "HISTORY", "No history archived yet.", hdata.note.clone())
+        return
+    }
+    let cards_h: u64 = if area.h >= 24 { 5 } else { 4 }
+    let gap: u64 = 1
+    let cw = sub(sub(area.w, gap * 3), 0) / 4
+    let x = area.x
+    let last_w = area.w - cw * 3 - gap * 3
+    kpi_card(mut b, batatui.rect(x, area.y, cw, cards_h), "CAPTURES", commas(hdata.captures), "archived captures", "▤", sky(), [])
+    kpi_card(mut b, batatui.rect(x + cw + gap, area.y, cw, cards_h), "DAYS COVERED", "${hdata.days}", "of ${hdata.retention_days}d retention", "◆", accent(), [])
+    kpi_card(mut b, batatui.rect(x + (cw + gap) * 2, area.y, cw, cards_h), "FIRST CAPTURE", clip(hist_date(hdata.first_captured_at.clone()), 10), "UTC", "↗", violet(), [])
+    kpi_card(mut b, batatui.rect(x + (cw + gap) * 3, area.y, last_w, cards_h), "LAST CAPTURE", clip(hist_date(hdata.last_captured_at.clone()), 10), "UTC", "↗", amber(), [])
+    let chart_y = area.y + cards_h + 1
+    let chart_h = sub(area.bottom(), chart_y)
+    if chart_h >= 4 {
+        draw_history_chart(mut b, batatui.rect(area.x, chart_y, area.w, chart_h), hdata)
+    }
+    let skipped = hdata.skipped_lines
+    if skipped > 0 && area.h >= 10 {
+        let note = "skipped ${skipped} corrupt history line(s)"
+        let nw = batatui.width(note)
+        if area.w > nw + 2 {
+            let _ = b.write(batatui.rect(sub(area.right(), nw), sub(area.bottom(), 1), nw, 1), note, batatui.fg(amber()))
+        }
+    }
+}

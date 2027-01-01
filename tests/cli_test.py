@@ -39,7 +39,10 @@ def main() -> int:
     # CLI contract.
     help_done = run("--help")
     check("--help exits 0", help_done.returncode == 0)
-    check("--help documents keys and periods", all(word in help_done.stdout for word in ("KAIUSAGE", "--period", "R refresh", "LIVE DATA")))
+    check("--help documents keys and periods", all(word in help_done.stdout for word in ("KAIUSAGE", "--period", "R refresh", "LIVE DATA", "--history", "1-5 views")))
+    hist_done = run("--history")
+    check("--history exits 0", hist_done.returncode == 0, hist_done.stderr[:120])
+    check("--history explains the local archive", "history:" in hist_done.stdout)
     bad = run("--bogus")
     check("unknown flag exits 2", bad.returncode == 2, f"exit={bad.returncode}")
     check("unknown flag explains itself", "unknown option" in bad.stdout + bad.stderr)
@@ -48,10 +51,11 @@ def main() -> int:
 
     # Wide frames for each view.
     expected = {
-        "overview": ["USAGE PULSE", "QUOTA RUNWAY", "TOP MODELS BY SPEND", "AGENT LOAD", "ATTENTION", "1 OVERVIEW"],
+        "overview": ["USAGE PULSE", "QUOTA RUNWAY", "TOP MODELS BY SPEND", "AGENT LOAD", "ATTENTION", "1 OVERVIEW", "5 HISTORY"],
         "models": ["PROVIDER MIX", "MODEL ROUTES", "ROUTE DOSSIER", "gpt-6.2-sol", "SHARE"],
-        "quotas": ["EXHAUSTED", "RE-AUTH", "UPCOMING RESETS", "CommandCode GOAT", "100.0%"],
+        "quotas": ["EXHAUSTED", "RE-AUTH", "UPCOMING RESETS", "CommandCode GOAT", "100.0%", "projected"],
         "agents": ["EFFICIENCY // DERIVED", "AGENT LOAD", "ACCOUNT LEDGER", "TOKEN ANATOMY", "ERROR FORENSICS"],
+        "history": ["05  HISTORY", "History is fetched on demand", "Offline and headless"],
     }
     for tab, needles in expected.items():
         lines = frame(["--tab", tab], 160, 44)
@@ -68,6 +72,10 @@ def main() -> int:
     check("--keys ? paints the help dialog", "HELP & KEYMAP" in text and "NAVIGATION" in text)
     text = "\n".join(frame(["--keys", "p"], 160, 44))
     check("--keys p cycles 30D → ALL", "ALL TIME" in text or ("ALL" in text and "CALLS / week" in text))
+    text = "\n".join(frame(["--keys", "5"], 160, 44))
+    check("--keys 5 opens History without disturbing periods", "05  HISTORY" in text and "30D" in text.splitlines()[0])
+    text = "\n".join(frame(["--keys", "5,p,p,p,p"], 160, 44))
+    check("period cycling wraps across all four periods while on History", "30D" in text.splitlines()[0])
     text = "\n".join(frame(["--tab", "quotas", "--keys", "j"], 80, 24))
     check("quota scroll J moves the card window", "showing cards 2–" in text)
 
@@ -79,7 +87,7 @@ def main() -> int:
 
     # Responsive grid: every view, three tight terminal sizes.
     for cols, rows in [(120, 36), (100, 30), (80, 24), (60, 20)]:
-        for tab in ("overview", "models", "quotas", "agents"):
+        for tab in ("overview", "models", "quotas", "agents", "history"):
             lines = frame(["--tab", tab], cols, rows)
             text = "\n".join(lines)
             check(f"{tab} @ {cols}x{rows} keeps the header", ("KAIUSAGE" in text or "◆ KAI" in text) and "AGENTS" in text)

@@ -59,6 +59,7 @@ pub fn provider_color(provider: str) -> batatui.Color {
         "commandcode" => amber()
         "opencode-go" => violet()
         "opencode-zen-free" => green()
+        "agy" => green()
         "anthropic-oauth" | "anthropic" => orange()
         "zcode" => pink()
         "qoder" => .Rgb(0x60,0xA5,0xFA)
@@ -86,6 +87,7 @@ pub fn provider_label(provider: str) -> str {
         "commandcode" => "CommandCode"
         "opencode-go" => "OpenCode Go"
         "opencode-zen-free" => "OpenCode Zen"
+        "agy" => "agy"
         "anthropic-oauth" | "anthropic" => "Anthropic"
         "zcode" => "ZCode"
         "qoder" => "Qoder"

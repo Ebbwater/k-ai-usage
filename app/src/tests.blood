@@ -249,15 +249,24 @@ test "key handling covers navigation, periods, sort, selection and help" {
     assert d.overlay == 0
     let _ = d.handle_key("q")
     assert d.handle_key("4") != .Quit
+    assert d.handle_key("5") != .Quit
+    assert d.tab == 4
+    // Period cycling has its own count; a 5-tab bar must never leak into periods.
+    for _ in 0..8 {
+        let _ = d.handle_key("p")
+        assert d.period < 4
+    }
+    let _ = d.handle_key("1")
+    assert d.tab == 0
 }
 
 test "headless frames render every view at wide, medium and narrow sizes" {
     let now = 1798182600i64 // 2026-12-25T08:30:00Z, near the captured snapshot
     let sizes = [(160u64, 44u64), (120u64, 36u64), (100u64, 30u64), (80u64, 24u64), (60u64, 20u64)]
-    let needles = ["USAGE PULSE", "MODEL ROUTES", "QUOTAS", "EFFICIENCY // DERIVED"]
+    let needles = ["USAGE PULSE", "MODEL ROUTES", "QUOTAS", "EFFICIENCY // DERIVED", "HISTORY"]
     for sz in sizes {
         let (w, h) = sz
-        for tab in 0..4 {
+        for tab in 0..5 {
             let d = test_dashboard(2)
             d.tab = tab
             let text = render_text(d, w, h, now)
@@ -269,6 +278,137 @@ test "headless frames render every view at wide, medium and narrow sizes" {
             assert text.contains("KAIUSAGE") || text.contains("◆ KAI")
         }
     }
+}
+
+test "phase 0 decodes holds and series timing fields" {
+    let raw = "{\"name\":\"7 days\",\"used\":50,\"remaining\":50,\"holds\":{\"since\":\"2026-12-19T14:01:01-08:00\",\"tokens\":16230056,\"cost\":10.68,\"priced\":true},\"resetsAt\":\"2026-12-26T13:52:51-08:00\"}"
+    let win = std.json.decode<Window>(raw) ?? Window {}
+    assert win.name == "7 days"
+    assert (win.remaining ?? 0.0) == 50.0
+    match win.holds {
+        .Some(h) => {
+            assert h.tokens == 16230056
+            assert h.cost > 10.0
+            match h.since {
+                .Some(s) => assert s == "2026-12-19T14:01:01-08:00",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    let point = std.json.decode<SeriesPoint>("{\"time\":\"2026-12-24T00:00:00-08:00\",\"calls\":10,\"retried\":2,\"timed\":5,\"ttft_ms\":100,\"decode_ms\":200,\"decode_out\":9,\"decode_n\":3}") ?? SeriesPoint {}
+    assert point.retried == 2 && point.timed == 5 && point.ttft_ms == 100
+    assert point.decode_ms == 200 && point.decode_out == 9 && point.decode_n == 3
+}
+
+test "forecast pace follows holds or nominal spans and refuses ineligible windows" {
+    let now = parse_epoch("2026-12-25T08:00:00Z") ?? 0
+    let reset_z = "2026-12-25T12:00:00Z".clone()
+    let since: Option<str> = .Some("2026-12-25T03:00:00Z".clone())
+    // 40% used after 5h of a 9h span (4h left) -> 40 + 40*(4/5) = 72.
+    match forecast_used(40.0, .Some(reset_z.clone()), since.clone(), "5 hours", now) {
+        .Some(p) => assert p > 71.9 && p < 72.1,
+        .None => assert false,
+    }
+    // Nominal fallback: 7 days window ending at reset, 50% at day 3.5 -> 100 at reset.
+    let reset7 = "2026-12-28T00:00:00Z".clone()
+    let now_mid = parse_epoch("2026-12-24T12:00:00Z") ?? 0
+    match forecast_used(50.0, .Some(reset7.clone()), .None, "7 days", now_mid) {
+        .Some(p) => assert p > 99.9 && p <= 100.0,
+        .None => assert false,
+    }
+    assert forecast_used(0.0, .Some(reset_z.clone()), since.clone(), "5 hours", now) is .None
+    assert forecast_used(100.0, .Some(reset_z.clone()), since.clone(), "5 hours", now) is .None
+    assert forecast_used(40.0, .Some(reset_z.clone()), since.clone(), "Month", now) is .None
+    assert forecast_used(40.0, .None, since.clone(), "5 hours", now) is .None
+    assert forecast_used(40.0, .Some(reset_z.clone()), .Some("2026-12-25T12:00:00Z".clone()), "5 hours", now) is .None
+    assert forecast_used(40.0, .Some("2026-12-25T07:00:00Z".clone()), since.clone(), "5 hours", now) is .None
+}
+
+test "history payload decodes, renders gaps honestly and carries loaded state" {
+    let raw = "{\"kind\":\"history\",\"enabled\":true,\"source_label\":\"test\",\"captures\":2,\"days\":2,\"retention_days\":90,\"first_captured_at\":\"2026-12-23T08:00:00Z\",\"last_captured_at\":\"2026-12-25T08:00:00Z\",\"skipped_lines\":1,\"note\":\"Daily buckets\",\"series\":[{\"label\":\"Dec 24\",\"time\":\"2026-12-24\",\"present\":true,\"calls\":100,\"errors\":1,\"cost\":1.5},{\"label\":\"Dec 25\",\"time\":\"2026-12-25\",\"present\":false,\"calls\":0}]}"
+    let hist = decode_history(raw) ?? HistoryPayload {}
+    assert hist.kind == "history" && hist.enabled && hist.captures == 2
+    assert hist.series.len() == 2 && hist.series[0].present && !hist.series[1].present
+    assert decode_history("{\"captured_at\":\"x\"}") is .None
+    let d = test_dashboard(2)
+    d.apply_history(hist)
+    d.tab = 4
+    let text = render_text(d, 160, 44, 1798182600i64)
+    assert text.contains("ARCHIVED DAILY USAGE") && text.contains("CAPTURES")
+    assert text.contains("· = missing day (gap)")
+    assert d.history_loaded && !d.history_loading && !d.history_stale
+    let d2 = test_dashboard(2)
+    d2.tab = 4
+    let empty = render_text(d2, 60, 20, 1798182600i64)
+    assert empty.contains("History is fetched on demand")
+}
+
+test "live alerts are announced once per window crossing and deduplicated" {
+    let d = Dashboard.bundled()
+    d.alert_seen = "".clone()
+    let payload = LivePayload {
+        captured_at: "2026-12-25T08:00:00Z".clone()
+        source_host: "test".clone()
+        periods: PeriodBundle { month: test_dashboard(2).snapshot() }
+    }
+    d.apply_live(payload.clone())
+    assert d.status_kind == 2
+    assert !d.alert_text.is_empty()
+    assert d.alert_text.contains("Alert:")
+    d.apply_live(payload.clone())
+    assert d.alert_text.is_empty()
+    assert d.status_kind == 1
+    // Fresh dashboard, same alert window -> announced once, then silent.
+    let d2 = Dashboard.bundled()
+    d2.apply_live(payload.clone())
+    assert !d2.alert_text.is_empty()
+    d2.apply_live(payload)
+    assert d2.alert_text.is_empty()
+}
+
+test "quota cards carry holds.since and render a paced forecast" {
+    let snap = Snapshot {
+        usage: Usage {}
+        quotas: [Quota {
+            provider: "codex".clone()
+            name: "Codex".clone()
+            kind: .Some("subscription".clone())
+            user: .Some("alice".clone())
+            windows: [Window {
+                name: "5 hours".clone()
+                used: .Some(50.0)
+                remaining: .Some(50.0)
+                resetsAt: .Some("2026-12-25T12:00:00Z".clone())
+                holds: .Some(Holds { since: .Some("2026-12-25T04:00:00Z".clone()) })
+            }]
+        }]
+        groups: [QuotaGroup {
+            label: "Codex alice".clone()
+            provider: "codex".clone()
+            kind: .Some("subscription".clone())
+            windows: [GroupWindow {
+                window: "5 hours".clone()
+                used: .Some(50.0)
+                resetsAt: .Some("2026-12-25T12:00:00Z".clone())
+            }]
+            worst: .Some(50.0)
+        }]
+        notes: []
+    }
+    let cards = quota_cards(snap.clone())
+    assert cards.len() == 1
+    match cards[0].windows[0].held_since {
+        .Some(s) => assert s == "2026-12-25T04:00:00Z",
+        .None => assert false,
+    }
+    let now = parse_epoch("2026-12-25T09:50:00Z") ?? 0
+    // elapsed 5h50m, left 2h10m -> 50 + 50*(130/350) = 68.57 -> 69%
+    let d = Dashboard.bundled()
+    d.periods = PeriodBundle { month: snap }
+    d.tab = 2
+    let text = render_text(d, 160, 44, now)
+    assert text.contains("projected 69% at reset (pace)")
 }
 
 test "overview renders all periods and both extra metrics without overflow" {

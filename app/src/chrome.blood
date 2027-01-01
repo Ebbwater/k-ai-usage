@@ -81,9 +81,9 @@ pub fn draw_header(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now:
     // Tabs.
     let tx = if wide { x0 + 31 } else { x0 + 9 }
     if tx + 34 < rx - 1 {
-        let labels_full = ["1 OVERVIEW", "2 MODELS", "3 QUOTAS", "4 AGENTS"]
-        let labels_short = ["OVERVIEW", "MODELS", "QUOTAS", "AGENTS"]
-        for t in 0..4 {
+        let labels_full = ["1 OVERVIEW", "2 MODELS", "3 QUOTAS", "4 AGENTS", "5 HISTORY"]
+        let labels_short = ["OVERVIEW", "MODELS", "QUOTAS", "AGENTS", "HISTORY"]
+        for t in 0..5 {
             let label = if wide { labels_full[t] } else { labels_short[t] }
             let cw = batatui.width(" $label ")
             if tx + cw > rx { break }
@@ -114,16 +114,18 @@ pub fn draw_footer(mut b: batatui.Buffer, area: batatui.Rect, d: Dashboard, now:
     b.paint(batatui.rect(area.x, y, w, 1), batatui.fg(ink()))
     let x = area.x + 1
     let hints_all: Vec<(str, str)> = match d.tab {
-        0 => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("C", "metric"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
-        1 => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("S", "sort"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
-        2 => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("J/K", "scroll"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
-        _ => [("1-4", "views"), ("TAB", "next"), ("P", "period"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        0 => [("1-5", "views"), ("TAB", "next"), ("P", "period"), ("C", "metric"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        1 => [("1-5", "views"), ("TAB", "next"), ("P", "period"), ("S", "sort"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        2 => [("1-5", "views"), ("TAB", "next"), ("P", "period"), ("J/K", "scroll"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        3 => [("1-5", "views"), ("TAB", "next"), ("P", "period"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        _ => [("1-5", "views"), ("TAB", "next"), ("P", "period"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
     }
     let hints_mid: Vec<(str, str)> = match d.tab {
-        0 => [("1-4", "views"), ("P", "period"), ("C", "metric"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
-        1 => [("1-4", "views"), ("P", "period"), ("S", "sort"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
-        2 => [("1-4", "views"), ("P", "period"), ("J/K", "scroll"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
-        _ => [("1-4", "views"), ("P", "period"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        0 => [("1-5", "views"), ("P", "period"), ("C", "metric"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        1 => [("1-5", "views"), ("P", "period"), ("S", "sort"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        2 => [("1-5", "views"), ("P", "period"), ("J/K", "scroll"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        3 => [("1-5", "views"), ("P", "period"), ("J/K", "select"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
+        _ => [("1-5", "views"), ("P", "period"), ("R", "refresh"), ("?", "help"), ("Q", "quit")]
     }
     let hints_min: Vec<(str, str)> = [("?", "help"), ("Q", "quit")]
     let hints = if w >= 126 { hints_all } else if w >= 94 { hints_mid } else { hints_min }
@@ -171,7 +173,7 @@ fn help_lines(d: Dashboard) -> Vec<batatui.Line> {
     let body_style = batatui.Style { fg: muted() }
     let dim_style = batatui.Style { fg: faint() }
     lines.push(batatui.rich([batatui.span("NAVIGATION", head_style)]))
-    lines.push(batatui.rich([batatui.span("  1 2 3 4", key_style), batatui.span("         Jump to Overview · Models · Quotas · Agents", body_style)]))
+    lines.push(batatui.rich([batatui.span("  1 2 3 4 5", key_style), batatui.span("       Jump to Overview · Models · Quotas · Agents · History", body_style)]))
     lines.push(batatui.rich([batatui.span("  TAB / SHIFT-TAB", key_style), batatui.span(" Next / previous view", body_style)]))
     lines.push(batatui.rich([batatui.span("  ← →", key_style), batatui.span("             Previous / next view", body_style)]))
     lines.push(batatui.rich([batatui.span("  P", key_style), batatui.span("               Cycle period: Today → 7D → 30D → All", body_style)]))
@@ -190,6 +192,7 @@ fn help_lines(d: Dashboard) -> Vec<batatui.Line> {
     lines.push(batatui.rich([batatui.span("  Quotas", key_style), batatui.span("    Subscription windows sorted worst-first with reset countdowns in UTC;", body_style)]))
     lines.push(batatui.rich([batatui.span("            ", key_style), batatui.span("auth errors, empty plans and credit balances sit alongside.", body_style)]))
     lines.push(batatui.rich([batatui.span("  Agents", key_style), batatui.span("    Derived efficiency metrics, agent load and the account ledger.", body_style)]))
+    lines.push(batatui.rich([batatui.span("  History", key_style), batatui.span("   Local archived daily usage (opt-in) and honest gap markers.", body_style)]))
     lines.push(batatui.line(""))
     lines.push(batatui.rich([batatui.span("DATA", head_style)]))
     lines.push(batatui.rich([batatui.span("  Source", key_style), batatui.span("    aiusage --json on your tracker host (magpie gateway, read-only)", body_style)]))

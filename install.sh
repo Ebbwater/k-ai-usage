@@ -11,7 +11,7 @@ TARGET=${KAIUSAGE_SSH_TARGET:-kaiusage-tracker}
 LABEL=${KAIUSAGE_SOURCE_LABEL:-ai-usage-host}
 REMOTE_BIN=${KAIUSAGE_REMOTE_BIN:-aiusage}
 REMOTE_COMMAND=${KAIUSAGE_REMOTE_COMMAND:-}
-LOCAL_BIN=${KAIUSAGE_LOCAL_BIN:-~/.local/bin/aiusage}
+LOCAL_BIN=${KAIUSAGE_LOCAL_BIN:-}
 REBUILD=0
 FORCE=0
 FORCE_CONFIG=0
@@ -34,9 +34,9 @@ Usage: install.sh [options]
   --label LABEL         Display label for the tracker host
   --remote-bin BIN      aiusage command/path on the tracker host (default: aiusage)
   --remote-command CMD  Restricted forced-command wrapper on the tracker host
-  --local-bin BIN       Local aiusage path (local mode)
-  --repo OWNER/REPO     GitHub repo for the one-line bootstrap (default: $KAIUSAGE_REPO or kylernunan/k-ai-usage)
-  --version TAG         Release tag for the bootstrap tarball (default: $KAIUSAGE_VERSION or v1.0.2; or latest)
+  --local-bin BIN       Local tracker path (local mode; default: bundled scripts/local_aiusage.py)
+  --repo OWNER/REPO     GitHub repo for the one-line bootstrap (default: $KAIUSAGE_REPO or Ebbwater/k-ai-usage)
+  --version TAG         Release tag for the bootstrap tarball (default: $KAIUSAGE_VERSION or v1.0.3; or latest)
   --rebuild             Run make build first (requires Blood + Clang)
   --force               Replace an existing non-symlink command path
   --force-config        Overwrite an existing profile file
@@ -63,8 +63,8 @@ shell_quote() {
 # When this script is piped in (`curl ... | sh`), there is no surrounding
 # checkout. Detect that, download the release tarball, and re-run the real
 # installer from the extracted tree with the original arguments.
-REPO=${KAIUSAGE_REPO:-kylernunan/k-ai-usage}
-RELEASE_TAG=${KAIUSAGE_VERSION:-v1.0.2}
+REPO=${KAIUSAGE_REPO:-Ebbwater/k-ai-usage}
+RELEASE_TAG=${KAIUSAGE_VERSION:-v1.0.3}
 
 bootstrap_from_release() {
   command -v curl >/dev/null 2>&1 || die "curl is required for the one-line install (or clone the repo and run ./install.sh)"
@@ -202,9 +202,13 @@ fi
 [ -f "$ROOT/scripts/live_snapshot.py" ] || die "runtime helper missing at $ROOT/scripts/live_snapshot.py"
 
 mkdir -p "$PREFIX/bin" "$PREFIX/scripts" "$PREFIX/integrations/herdr" "$PREFIX/config" "$PREFIX/data" "$(dirname "$CONFIG")"
-cp "$ROOT/bin/kaiusage" "$PREFIX/bin/kaiusage"
+# Atomic binary replace: a running hc/KAIUSAGE terminal can keep its old inode,
+# while the next launch picks up the new release instead of hitting ETXTBSY.
+cp "$ROOT/bin/kaiusage" "$PREFIX/bin/.kaiusage.new.$$"
+mv -f "$PREFIX/bin/.kaiusage.new.$$" "$PREFIX/bin/kaiusage"
 cp "$ROOT/kaiusage" "$PREFIX/kaiusage"
 cp "$ROOT/scripts/live_snapshot.py" "$PREFIX/scripts/live_snapshot.py"
+cp "$ROOT/scripts/local_aiusage.py" "$PREFIX/scripts/local_aiusage.py"
 cp "$ROOT/scripts/kaiusage-source" "$PREFIX/scripts/kaiusage-source"
 cp "$ROOT/scripts/install-source-host.sh" "$PREFIX/scripts/install-source-host.sh"
 cp "$ROOT/config/kaiusage.env.example" "$PREFIX/config/kaiusage.env.example"
@@ -215,7 +219,7 @@ cp "$ROOT/integrations/herdr/run-kaiusage.sh" "$PREFIX/integrations/herdr/run-ka
 cp "$ROOT/docs/CONNECTING.md" "$PREFIX/CONNECTING.md" 2>/dev/null || true
 cp "$ROOT/README.md" "$PREFIX/README.md" 2>/dev/null || true
 chmod +x "$PREFIX/kaiusage" "$PREFIX/bin/kaiusage" "$PREFIX/scripts/live_snapshot.py" \
-  "$PREFIX/scripts/kaiusage-source" "$PREFIX/scripts/install-source-host.sh" \
+  "$PREFIX/scripts/local_aiusage.py" "$PREFIX/scripts/kaiusage-source" "$PREFIX/scripts/install-source-host.sh" \
   "$PREFIX/integrations/herdr/ensure_pane.py" "$PREFIX/integrations/herdr/run-kaiusage.sh"
 
 if [ -e "$CONFIG" ] && [ "$FORCE_CONFIG" -eq 0 ]; then
@@ -233,7 +237,11 @@ else
         printf 'KAIUSAGE_REMOTE_BIN=%s\n' "$(shell_quote "$REMOTE_BIN")"
       fi
     elif [ "$MODE" = local ]; then
-      printf 'KAIUSAGE_LOCAL_BIN=%s\n' "$(shell_quote "$LOCAL_BIN")"
+      if [ -n "$LOCAL_BIN" ]; then
+        printf 'KAIUSAGE_LOCAL_BIN=%s\n' "$(shell_quote "$LOCAL_BIN")"
+      else
+        printf 'KAIUSAGE_LOCAL_BIN=%s\n' "$(shell_quote "$PREFIX/scripts/local_aiusage.py")"
+      fi
     elif [ "$MODE" = fixture ]; then
       printf 'KAIUSAGE_FIXTURE_DIR=%s\n' "$(shell_quote "$PREFIX/data")"
     fi
