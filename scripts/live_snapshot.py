@@ -72,6 +72,13 @@ DEFAULTS: dict[str, str] = {
     "KAIUSAGE_HISTORY_ENABLED": "0",
     "KAIUSAGE_HISTORY_DIR": "",
     "KAIUSAGE_HISTORY_RETENTION_DAYS": "90",
+    # Local-tracker pricing/adapters (local mode; passed through to the
+    # tracker subprocess environment by the launcher/profile export).
+    "KAIUSAGE_PRICES_JSON": "",
+    "KAIUSAGE_FREE_PROVIDERS": "",
+    "KAIUSAGE_CLAUDE_PROJECTS_DIR": "",
+    "KAIUSAGE_CODEX_SESSIONS_DIR": "",
+    "KAIUSAGE_AUTO_REFRESH_SECS": "0",
 }
 
 

@@ -2,14 +2,21 @@
 """Machine-agnostic local tracker: emit the `aiusage --json --period P` contract
 from whatever local sources exist on this machine.
 
-Discovery (all optional, all read-only):
-  1. Local magpie gateway at MAGPIE_GATEWAY (default http://127.0.0.1:3425):
-     when reachable, it is the primary usage + quota source (covers every
-     provider the local gateway routes).
-  2. Otherwise local agent state is discovered at standard XDG/home paths:
-     OpenCode `opencode.db` assistant messages (per-call tokens/cost/timing),
-     Hermes `state.db` session-model aggregates, Hermes `auth.json`, Claude
-     CLI credentials, and Codex `auth.json`.
+Discovery (all optional, all read-only, no gateway required):
+  1. Usage adapters, merged (not either/or): a reachable local magpie
+     gateway at MAGPIE_GATEWAY (default http://127.0.0.1:3425) is authoritative
+     for the provider/model routes it reports; local agent state fills every
+     route the gateway does not cover:
+       - OpenCode `opencode.db` assistant messages (per-call tokens/timing;
+         the stored cost is almost always 0, so pricing falls through below)
+       - Hermes `state.db` session-model aggregates (estimated cost when recorded)
+       - Claude Code `~/.claude/projects/**/*.jsonl` assistant usage blocks
+       - Codex session rollouts (`~/.codex/sessions/**/rollout-*.jsonl`)
+  2. Pricing (dep-free): cost resolution per event is source cost > known-free
+     (`*-free` models, Ollama, KAIUSAGE_FREE_PROVIDERS) > vendored token price
+     table (`scripts/prices.json`, fitted by `scripts/fit_prices.py` from
+     gateway snapshots; override with KAIUSAGE_PRICES_JSON) > honest
+     `unpriced` (counted, excluded from spend, never silently $0).
   3. Local subscription quotas: Anthropic (Claude credentials), Codex
      (ChatGPT backend), and agy (`agy usage --json`, Gemini Models limits),
      added when not already provided by a local gateway.
@@ -28,6 +35,7 @@ import argparse
 import base64
 import datetime as dt
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -107,6 +115,19 @@ CODEX_AUTH = _pick_existing("CODEX_AUTH", [
     os.path.join(CODEX_HOME, "auth.json"),
     "~/.codex/auth.json",
 ])
+CLAUDE_PROJECTS_DIR = _pick_file("KAIUSAGE_CLAUDE_PROJECTS_DIR", [
+    os.environ.get("CLAUDE_PROJECTS_DIR", "").strip(),
+    "~/.claude/projects",
+])
+CODEX_SESSIONS_DIR = _pick_file("KAIUSAGE_CODEX_SESSIONS_DIR", [
+    os.environ.get("CODEX_SESSIONS_DIR", "").strip(),
+    os.path.join(CODEX_HOME, "sessions"),
+])
+PRICES_FILE = os.environ.get("KAIUSAGE_PRICES_JSON", "").strip()
+FREE_PROVIDERS = {
+    *(p.strip().lower() for p in os.environ.get("KAIUSAGE_FREE_PROVIDERS", "").split(",") if p.strip()),
+    "ollama",
+}
 ANTHROPIC_TOKEN_URL = os.environ.get("ANTHROPIC_TOKEN_URL", "https://platform.claude.com/v1/oauth/token")
 ANTHROPIC_USAGE_URL = os.environ.get("ANTHROPIC_USAGE_URL", "https://api.anthropic.com/api/oauth/usage")
 ANTHROPIC_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -411,15 +432,263 @@ def _base_event() -> dict:
     return _empty_totals() | {"agent": "", "provider": "", "account": "", "model": "", "session": ""}
 
 
+# ------------------------------------------------------------- dep-free pricing --
+# Rates are USD per 1M tokens: input / output / cache_read / cache_write.
+# Reasoning tokens are billed at the output rate (the convention the gateway
+# snapshots fit). The embedded defaults cover the DeepSeek family even when
+# prices.json is absent; scripts/prices.json (fit_prices.py) overrides/extends.
+_DEFAULT_PRICES = {
+    "deepseek-v4.1-flash": {"input": 0.125927, "output": 0.381234, "cache_read": 0.003533, "cache_write": 0.125927},
+    "deepseek-v4-flash": {"input": 0.125927, "output": 0.381234, "cache_read": 0.003533, "cache_write": 0.125927},
+    "deepseek-v4-pro": {"input": 0.666868, "output": 0.794746, "cache_read": 0.026604, "cache_write": 0.666868},
+}
+_PRICES_CACHE: dict = {}
+
+
+def _prices_path() -> str:
+    if PRICES_FILE:
+        return os.path.expanduser(PRICES_FILE)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "prices.json")
+
+
+def _load_price_models() -> dict:
+    path = _prices_path()
+    try:
+        sig = (path, os.path.getmtime(path))
+    except OSError:
+        sig = (path, None)
+    if _PRICES_CACHE.get("sig") == sig and "models" in _PRICES_CACHE:
+        return _PRICES_CACHE["models"]
+    models = {k: dict(v) for k, v in _DEFAULT_PRICES.items()}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        entries = payload.get("models") if isinstance(payload, dict) else None
+        if isinstance(entries, dict):
+            for key, rates in entries.items():
+                if isinstance(rates, dict) and any(
+                    isinstance(rates.get(f), (int, float)) for f in ("input", "output")
+                ):
+                    models[str(key).strip().lower()] = rates
+    except Exception:
+        pass
+    _PRICES_CACHE["sig"] = sig
+    _PRICES_CACHE["models"] = models
+    return models
+
+
+def _model_variants(model: str) -> list[str]:
+    """Lookup keys for a model id, richest first.
+
+    `commandcode/deepseek/deepseek-v4.1-flash-fast` yields the full id,
+    `commandcode/deepseek-v4.1-flash`, `deepseek/deepseek-v4.1-flash`,
+    `deepseek-v4.1-flash`, plus context/variant-stripped forms
+    (`-900k` context suffix, `-fast` speed suffix).
+    """
+    parts = [p for p in (model or "").strip().lower().split("/") if p]
+    if not parts:
+        return []
+    out: list[str] = []
+
+    def add(x: str) -> None:
+        cleaned = re.sub(r"-\d+k$", "", re.sub(r"-fast$", "", x))
+        for cand in (x, cleaned):
+            if cand and cand not in out:
+                out.append(cand)
+
+    add("/".join(parts))
+    if len(parts) >= 2:
+        add(f"{parts[0]}/{parts[-1]}")
+        add("/".join(parts[-2:]))
+    add(parts[-1])
+    return out
+
+
+def _price_lookup(provider: str, model: str) -> dict | None:
+    models = _load_price_models()
+    prov = (provider or "").strip().lower()
+    for variant in _model_variants(model):
+        for key in (f"{prov}/{variant}" if prov else "", variant):
+            if key and key in models:
+                return models[key]
+    return None
+
+
+def _is_free(provider: str, model: str) -> bool:
+    if (provider or "").strip().lower() in FREE_PROVIDERS:
+        return True
+    last = (model or "").strip().lower().rstrip("/").split("/")[-1]
+    return last.endswith("-free") or last.endswith(":free") or last == "free"
+
+
+def _strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments and trailing commas, respecting strings."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        elif ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1  # trailing comma: drop it
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+_LOCAL_PROVIDERS_CACHE: dict = {}
+
+
+def _local_provider_names() -> set[str]:
+    """OpenCode providers configured with a private/loopback/CGNAT baseURL.
+
+    Self-hosted providers (local model servers on LAN/Tailscale addresses)
+    have no per-token bill; classifying them free keeps the unpriced count
+    meaningful. The magpie provider is excluded: it is a gateway to paid
+    upstreams, so its unpriced routes stay unpriced (its priced routes are
+    matched by the price table before this check anyway).
+    """
+    if "names" in _LOCAL_PROVIDERS_CACHE:
+        return _LOCAL_PROVIDERS_CACHE["names"]
+    names: set[str] = set()
+    cfg_dir = os.path.expanduser(os.path.join(XDG_CONFIG, "opencode"))
+    for fname in ("opencode.jsonc", "opencode.json"):
+        path = os.path.join(cfg_dir, fname)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                cfg = json.loads(_strip_jsonc(fh.read()))
+        except Exception:
+            continue
+        providers = cfg.get("provider") if isinstance(cfg, dict) else None
+        if not isinstance(providers, dict):
+            continue
+        for name, spec in providers.items():
+            if str(name).strip().lower() == "magpie" or not isinstance(spec, dict):
+                continue
+            options = spec.get("options") if isinstance(spec.get("options"), dict) else {}
+            host = urllib.parse.urlparse(str(options.get("baseURL") or "")).hostname or ""
+            is_local = host in ("localhost",) or host.endswith((".local", ".lan", ".internal"))
+            if not is_local and host:
+                try:
+                    is_local = not ipaddress.ip_address(host).is_global
+                except ValueError:
+                    is_local = False
+            if is_local:
+                names.add(str(name).strip().lower())
+    _LOCAL_PROVIDERS_CACHE["names"] = names
+    return names
+
+
+def _apply_price(ev: dict) -> None:
+    """Resolve ev cost in place: source > free > price table > unpriced.
+
+    Sets ev["cost"], ev["unpriced"] (in calls) and ev["_cost_source"] for the
+    snapshot note. A source-recorded $0 is *not* trusted as priced: agent
+    state files store cost=0 for subscription/internal routes, which is how
+    priced providers used to render as silently $0 in the overview.
+    """
+    calls = int(ev.get("calls") or 0) or 1
+    source_cost = float(ev.get("cost") or 0.0)
+    if source_cost > 0:
+        ev["cost"] = source_cost
+        ev["unpriced"] = 0
+        ev["_cost_source"] = "source"
+        return
+    ev["cost"] = 0.0
+    if _is_free(str(ev.get("provider") or ""), str(ev.get("model") or "")):
+        ev["unpriced"] = 0
+        ev["_cost_source"] = "free"
+        return
+    rates = _price_lookup(str(ev.get("provider") or ""), str(ev.get("model") or ""))
+    if rates is not None:
+        def rate(field: str, fallback: float) -> float:
+            val = rates.get(field)
+            return float(val) if isinstance(val, (int, float)) else fallback
+
+        r_in = rate("input", 0.0)
+        ev["cost"] = (
+            int(ev.get("input") or 0) * r_in
+            + (int(ev.get("output") or 0) + int(ev.get("reasoning") or 0)) * rate("output", r_in)
+            + int(ev.get("cache_read") or 0) * rate("cache_read", 0.0)
+            + int(ev.get("cache_write") or 0) * rate("cache_write", r_in)
+        ) / 1e6
+        ev["unpriced"] = 0
+        ev["_cost_source"] = "price-table"
+        return
+    if str(ev.get("provider") or "").strip().lower() in _local_provider_names():
+        ev["unpriced"] = 0
+        ev["_cost_source"] = "free"
+        return
+    ev["unpriced"] = calls
+    ev["_cost_source"] = "unpriced"
+
+
+def _coverage_key(provider: str, model: str) -> tuple[str, str]:
+    """(provider, basename-model) key matching local events to gateway routes.
+
+    Magpie-routed local events carry provider `magpie` with the real route in
+    the model id (`commandcode/deepseek/…`); unwrap that prefix so coverage
+    compares equal to the gateway's own (commandcode, deepseek/…) rows.
+    """
+    prov = (provider or "").strip().lower()
+    parts = [p for p in (model or "").strip().lower().split("/") if p]
+    if prov == "magpie" and len(parts) >= 3:
+        prov, parts = parts[0], parts[1:]
+    base = parts[-1] if parts else ""
+    base = re.sub(r"-\d+k$", "", re.sub(r"-fast$", "", base))
+    return prov, base
+
+
+def _iso_to_epoch(value) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            dtv = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if dtv.tzinfo is None:
+                dtv = dtv.replace(tzinfo=dt.timezone.utc)
+            return dtv.timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def _sqlite_uri(path: str) -> str:
     return f"file:{urllib.parse.quote(os.path.abspath(path))}?mode=ro"
 
 
-def load_events(period: str, info: dict, ids: dict) -> list[dict]:
+def _opencode_events(cutoff: float | None, ids: dict) -> list[dict]:
+    """OpenCode assistant messages: one event per API response, with per-call tokens."""
     events: list[dict] = []
-    cutoff = None if period == "all" else info["start"]
-
-    # OpenCode assistant messages: one event per API response, with per-call tokens.
     if OPENCODE_DB and os.path.exists(OPENCODE_DB):
         try:
             conn = sqlite3.connect(_sqlite_uri(OPENCODE_DB), uri=True)
@@ -460,7 +729,6 @@ def load_events(period: str, info: dict, ids: dict) -> list[dict]:
                     "cache_read": int(cache.get("read") or 0),
                     "cache_write": int(cache.get("write") or 0),
                     "cost": float(obj.get("cost") or 0.0),
-                    "unpriced": 1 if raw_provider == "magpie" and not obj.get("cost") else 0,
                 })
                 finish = str(obj.get("finish") or "").lower()
                 if finish in {"error", "aborted", "failed"} or obj.get("error"):
@@ -476,11 +744,16 @@ def load_events(period: str, info: dict, ids: dict) -> list[dict]:
                     ev["decode_ms"] = decode
                     ev["decode_out"] = ev["output"]
                     ev["decode_n"] = 1
+                _apply_price(ev)
                 events.append(ev)
         except sqlite3.Error:
             pass
+    return events
 
-    # Hermes local per-session/model aggregates (bucketed by last_seen).
+
+def _hermes_events(cutoff: float | None, ids: dict) -> list[dict]:
+    """Hermes local per-session/model aggregates (bucketed by last_seen)."""
+    events: list[dict] = []
     if HERMES_STATE_DB and os.path.exists(HERMES_STATE_DB):
         try:
             conn = sqlite3.connect(_sqlite_uri(HERMES_STATE_DB), uri=True)
@@ -518,11 +791,132 @@ def load_events(period: str, info: dict, ids: dict) -> list[dict]:
                     "cache_write": int(cw or 0),
                     "reasoning": int(reasoning or 0),
                     "cost": cost,
-                    "unpriced": 0,
                 })
+                _apply_price(ev)
                 events.append(ev)
         except sqlite3.Error:
             pass
+    return events
+
+
+def _claude_code_events(cutoff: float | None, ids: dict) -> list[dict]:
+    """Claude Code project transcripts: one event per assistant usage block."""
+    events: list[dict] = []
+    root = CLAUDE_PROJECTS_DIR
+    if not root or not os.path.isdir(root):
+        return events
+    for path in sorted(Path(root).rglob("*.jsonl")):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+            if not usage:
+                continue
+            ts = _iso_to_epoch(obj.get("timestamp"))
+            if ts <= 0 or (cutoff is not None and ts < cutoff):
+                continue
+            ev = _base_event()
+            ev.update({
+                "ts": ts,
+                "agent": "claude-code",
+                "provider": "anthropic",
+                "account": ids["anthropic"],
+                "model": str(msg.get("model") or "unknown"),
+                "session": str(obj.get("sessionId") or path.stem),
+                "calls": 1,
+                "input": int(usage.get("input_tokens") or 0),
+                "output": int(usage.get("output_tokens") or 0),
+                "cache_read": int(usage.get("cache_read_input_tokens") or 0),
+                "cache_write": int(usage.get("cache_creation_input_tokens") or 0),
+                "cost": 0.0,
+            })
+            if obj.get("isApiErrorMessage"):
+                ev["errors"] = 1
+            _apply_price(ev)
+            events.append(ev)
+    return events
+
+
+def _codex_events(cutoff: float | None, ids: dict) -> list[dict]:
+    """Codex session rollouts: one event per `token_count` (last-usage) record.
+
+    Only `last_token_usage` is summed: `total_token_usage` is cumulative per
+    session and would double-count every earlier turn.
+    """
+    events: list[dict] = []
+    root = CODEX_SESSIONS_DIR
+    if not root or not os.path.isdir(root):
+        return events
+    for path in sorted(Path(root).rglob("rollout-*.jsonl")):
+        model = "unknown"
+        session = path.stem
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+            kind = obj.get("type")
+            if kind == "turn_context" and payload.get("model"):
+                model = str(payload["model"])
+                continue
+            if kind == "session_meta" and payload.get("id"):
+                session = str(payload["id"])
+                continue
+            if kind != "event_msg" or payload.get("type") != "token_count":
+                continue
+            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+            last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+            if not last:
+                continue
+            ts = _iso_to_epoch(obj.get("timestamp"))
+            if ts <= 0 or (cutoff is not None and ts < cutoff):
+                continue
+            cached = int(last.get("cached_input_tokens") or 0)
+            ev = _base_event()
+            ev.update({
+                "ts": ts,
+                "agent": "codex",
+                "provider": "codex",
+                "account": ids["codex"],
+                "model": model,
+                "session": session,
+                "calls": 1,
+                "input": max(0, int(last.get("input_tokens") or 0) - cached),
+                "output": int(last.get("output_tokens") or 0),
+                "reasoning": int(last.get("reasoning_output_tokens") or 0),
+                "cache_read": cached,
+                "cost": 0.0,
+            })
+            _apply_price(ev)
+            events.append(ev)
+    return events
+
+
+def load_events(period: str, info: dict, ids: dict) -> list[dict]:
+    """All local usage adapters merged. The magpie gateway, when reachable, is
+    merged at aggregation time (build_usage), not here."""
+    cutoff = None if period == "all" else info["start"]
+    events: list[dict] = []
+    events.extend(_opencode_events(cutoff, ids))
+    events.extend(_hermes_events(cutoff, ids))
+    events.extend(_claude_code_events(cutoff, ids))
+    events.extend(_codex_events(cutoff, ids))
     return events
 
 
@@ -540,25 +934,14 @@ def _aggregate(events: list[dict], key_fields: tuple[str, ...]) -> list[dict]:
     return list(buckets.values())
 
 
-def build_usage(period: str, now: float, ids: dict) -> dict:
-    if period == "all":
-        # First get the earliest timestamp so weekly buckets cover the full local history.
-        probe = load_events("all", {"start": 0.0}, ids)
-        earliest = min((e["ts"] for e in probe), default=None)
-        info = period_bounds("all", now, earliest)
-        events = probe
-    else:
-        info = period_bounds(period, now)
-        events = load_events(period, info, ids)
-    # Filter by period bounds (also applies to all: no lower cutoff beyond its start).
-    filtered = []
-    for ev in events:
-        idx = _bucket_index(ev["ts"], period, info, now)
-        if idx is None:
-            continue
-        ev["_idx"] = idx
-        filtered.append(ev)
+_AGENT_LABELS = {
+    "opencode": "OpenCode", "hermes": "Hermes",
+    "claude-code": "Claude Code", "codex": "Codex",
+}
 
+
+def _aggregate_usage(filtered: list[dict], info: dict):
+    """(totals, series, agents, models, accounts, session_count) for events."""
     series = []
     for iso, label, _epoch in info["buckets"]:
         row = _empty_totals()
@@ -574,7 +957,8 @@ def build_usage(period: str, now: float, ids: dict) -> dict:
     for row in _aggregate(filtered, ("agent",)):
         aid = row.get("agent") or "unknown"
         row["id"] = aid
-        row["name"] = ("OpenCode · " if aid == "opencode" else "Hermes · " if aid == "hermes" else "") + HOST
+        label = _AGENT_LABELS.get(aid, "")
+        row["name"] = (f"{label} · " if label else "") + HOST
         row["icon"] = ""
         agents.append(row)
 
@@ -599,23 +983,123 @@ def build_usage(period: str, now: float, ids: dict) -> dict:
         row["icon"] = ""
         accounts.append(row)
 
-    for group, field in ((agents, "calls"), (models, "calls"), (accounts, "calls")):
-        group.sort(key=lambda r: (-int(r.get(field) or 0), -float(r.get("cost") or 0.0)))
+    for group in (agents, models, accounts):
+        group.sort(key=lambda r: (-int(r.get("calls") or 0), -float(r.get("cost") or 0.0)))
 
-    session_ids = {e.get("session") for e in filtered if e.get("session")}
+    session_count = len({e.get("session") for e in filtered if e.get("session")})
+    return totals, series, agents, models, accounts, session_count
+
+
+def _cost_source_counts(events: list[dict]) -> dict:
+    counts: dict[str, int] = {}
+    for ev in events:
+        src = str(ev.get("_cost_source") or "source")
+        counts[src] = counts.get(src, 0) + int(ev.get("calls") or 0)
+    return counts
+
+
+def _merge_rows(existing: list, new_rows: list, keyfn) -> list:
+    index = {}
+    for row in existing:
+        if isinstance(row, dict):
+            index.setdefault(keyfn(row), row)
+    for row in new_rows:
+        key = keyfn(row)
+        if key in index:
+            _add(index[key], row)
+        else:
+            existing.append(row)
+            index[key] = row
+    existing.sort(key=lambda r: (-int(r.get("calls") or 0), -float(r.get("cost") or 0.0)))
+    return existing
+
+
+def _merge_into_gateway(gw_usage: dict, agg) -> dict:
+    """Add uncovered local aggregates onto a gateway usage payload.
+
+    The gateway stays authoritative for every (provider, model) route it
+    reports; local adapters contribute only routes outside that coverage, so
+    merged totals never double-count the same traffic.
+    """
+    totals, series, agents, models, accounts, session_count = agg
+    usage = dict(gw_usage)
+    for field in FIELDS:
+        base = usage.get(field)
+        usage[field] = (float(base or 0.0) if field == "cost" else int(base or 0)) + totals[field]
+
+    gw_series = usage.get("series") if isinstance(usage.get("series"), list) else []
+    if len(gw_series) == len(series):
+        for dst, src in zip(gw_series, series):
+            if isinstance(dst, dict):
+                _add(dst, src)
+    else:
+        by_time = {str(r.get("time")): r for r in gw_series if isinstance(r, dict)}
+        for src in series:
+            dst = by_time.get(str(src.get("time")))
+            if dst is not None:
+                _add(dst, src)
+    usage["series"] = gw_series
+
+    usage["agents"] = _merge_rows(
+        list(usage.get("agents") or []), agents,
+        lambda r: str(r.get("id") or r.get("agent") or ""))
+    usage["models"] = _merge_rows(
+        list(usage.get("models") or []), models,
+        lambda r: (str(r.get("provider") or ""), str(r.get("model") or "")))
+    usage["accounts"] = _merge_rows(
+        list(usage.get("accounts") or []), accounts,
+        lambda r: (str(r.get("provider") or ""), str(r.get("account") or r.get("name") or "")))
+    usage["sessionCount"] = int(usage.get("sessionCount") or 0) + session_count
+    return usage
+
+
+def build_usage(period: str, now: float, ids: dict, gw_usage: dict | None = None) -> dict:
+    if period == "all":
+        # First get the earliest timestamp so weekly buckets cover the full local history.
+        probe = load_events("all", {"start": 0.0}, ids)
+        earliest = min((e["ts"] for e in probe), default=None)
+        info = period_bounds("all", now, earliest)
+        events = probe
+    else:
+        info = period_bounds(period, now)
+        events = load_events(period, info, ids)
+    # Filter by period bounds (also applies to all: no lower cutoff beyond its start).
+    filtered = []
+    for ev in events:
+        idx = _bucket_index(ev["ts"], period, info, now)
+        if idx is None:
+            continue
+        ev["_idx"] = idx
+        filtered.append(ev)
+
+    if gw_usage is not None:
+        gw_models = gw_usage.get("models") if isinstance(gw_usage.get("models"), list) else []
+        coverage = {
+            _coverage_key(str(m.get("provider") or ""), str(m.get("model") or ""))
+            for m in gw_models if isinstance(m, dict)
+        }
+        uncovered = [
+            ev for ev in filtered
+            if _coverage_key(str(ev.get("provider") or ""), str(ev.get("model") or "")) not in coverage
+        ]
+        usage = _merge_into_gateway(gw_usage, _aggregate_usage(uncovered, info))
+        return {"usage": usage, "_cost_sources": _cost_source_counts(uncovered)}
+
+    totals, series, agents, models, accounts, session_count = _aggregate_usage(filtered, info)
     return {
         "usage": {
             "period": period,
             "since": info["since"],
             "bucket": info["bucket"],
             "series": series,
-            "sessionCount": len(session_ids),
+            "sessionCount": session_count,
             **totals,
             "agents": agents,
             "models": models,
             "accounts": accounts,
             "path": f"local:{HOST}",
-        }
+        },
+        "_cost_sources": _cost_source_counts(filtered),
     }
 
 
@@ -1287,13 +1771,18 @@ def build_quotas(ids: dict, gateway_list: list | None = None) -> tuple[list, lis
 
 
 def build_snapshot(period: str, now: float, ids: dict) -> dict:
+    # Merge, don't choose: the gateway (when reachable) is authoritative for
+    # the routes it reports, local adapters add every route it does not cover.
+    # With no gateway the local adapters + dep-free pricing stand alone.
     gw_usage = gateway_usage(period)
-    if gw_usage is not None:
-        quotas, groups, notes = build_quotas(ids, gateway_quotas())
-        return {"usage": gw_usage, "quotas": quotas, "groups": groups, "notes": notes}
-    usage_pack = build_usage(period, now, ids)
-    quotas, groups, notes = build_quotas(ids, None)
-    return {"usage": usage_pack["usage"], "quotas": quotas, "groups": groups, "notes": notes}
+    pack = build_usage(period, now, ids, gw_usage=gw_usage)
+    quotas, groups, notes = build_quotas(ids, gateway_quotas() if gw_usage is not None else None)
+    sources = pack.get("_cost_sources") or {}
+    if sources:
+        bits = ", ".join(f"{k}={int(v):,}" for k, v in sorted(sources.items()))
+        origin = "local routes merged over gateway" if gw_usage is not None else "local"
+        notes.append(f"cost sources ({origin}, calls): {bits}")
+    return {"usage": pack["usage"], "quotas": quotas, "groups": groups, "notes": notes}
 
 
 def main(argv: list[str]) -> int:

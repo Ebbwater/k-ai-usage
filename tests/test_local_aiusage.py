@@ -108,6 +108,8 @@ class LocalTrackerTests(unittest.TestCase):
             "AGY_USAGE_DISABLE": "1",
             "AGY_CACHE_FILE": str(self.dir / "agy-cache.json"),
             "MAGPIE_GATEWAY": "http://127.0.0.1:1",  # nothing listening: force local-DB mode
+            "KAIUSAGE_CLAUDE_PROJECTS_DIR": str(self.dir / "missing-claude-projects"),
+            "KAIUSAGE_CODEX_SESSIONS_DIR": str(self.dir / "missing-codex-sessions"),
             "AIUSAGE_LOCAL_HOST": "node-a",
         }
         done = subprocess.run(
@@ -330,6 +332,8 @@ class LocalTrackerTests(unittest.TestCase):
             "ANTHROPIC_CACHE_FILE": str(self.dir / "a.json"),
             "CODEX_CACHE_FILE": str(self.dir / "c.json"),
             "MAGPIE_GATEWAY": f"http://127.0.0.1:{srv.server_address[1]}",
+            "KAIUSAGE_CLAUDE_PROJECTS_DIR": str(self.dir / "missing-claude-projects"),
+            "KAIUSAGE_CODEX_SESSIONS_DIR": str(self.dir / "missing-codex-sessions"),
             "AIUSAGE_LOCAL_HOST": "node-c",
         }
         done = subprocess.run(

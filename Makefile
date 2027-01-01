@@ -26,6 +26,7 @@ verify: check test build
 	python3 tests/test_connection.py
 	python3 tests/test_history.py
 	python3 tests/test_local_aiusage.py
+	python3 tests/test_local_pricing.py
 	python3 tests/interactive_test.py --offline
 	python3 tests/interactive_test.py
 

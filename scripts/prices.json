@@ -1,0 +1,62 @@
+{
+  "_meta": {
+    "generated_by": "scripts/fit_prices.py",
+    "note": "Per-1M-token USD rates fitted from gateway aiusage snapshots (reasoning billed at output rate; cache_write falls back to the input rate when unobserved). Used by local_aiusage.py only when a source recorded no cost; free models are recognized by name.",
+    "sources": [
+      "week.json",
+      "month.json",
+      "all.json",
+      "kserver30.json"
+    ]
+  },
+  "models": {
+    "codex/gpt-6-luna": {
+      "cache_read": 0.012252,
+      "cache_write": 0.103645,
+      "input": 0.103645,
+      "median_err_pct": 0.0,
+      "output": 0.411922,
+      "samples": 7
+    },
+    "commandcode/deepseek-v4.1-flash": {
+      "cache_read": 0.003548,
+      "cache_write": 0.109651,
+      "input": 0.109651,
+      "median_err_pct": 0.0,
+      "output": 0.416242,
+      "samples": 4
+    },
+    "deepseek-v4.1-flash": {
+      "cache_read": 0.003533,
+      "cache_write": 0.125927,
+      "input": 0.125927,
+      "median_err_pct": 2.0,
+      "output": 0.381234,
+      "samples": 9
+    },
+    "glm-5.3-flash": {
+      "cache_read": 0.032293,
+      "cache_write": 0.131187,
+      "input": 0.131187,
+      "median_err_pct": 7.1,
+      "output": 0.517283,
+      "samples": 5
+    },
+    "gpt-6-luna": {
+      "cache_read": 0.012267,
+      "cache_write": 0.389866,
+      "input": 0.103506,
+      "median_err_pct": 0.0,
+      "output": 0.413344,
+      "samples": 9
+    },
+    "opencode-go/deepseek-v4.1-flash": {
+      "cache_read": 0.003404,
+      "cache_write": 0.087875,
+      "input": 0.087875,
+      "median_err_pct": 0.1,
+      "output": 0.543583,
+      "samples": 4
+    }
+  }
+}

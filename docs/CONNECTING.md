@@ -238,19 +238,36 @@ KAIUSAGE_SOURCE_LABEL=my-machine
 ```
 
 `scripts/local_aiusage.py` discovers sources automatically and never writes to
-the tracker host:
+the tracker host. Sources are **merged, not either/or**, and no gateway is
+required:
 
-- **Local magpie gateway first:** if `MAGPIE_GATEWAY` (default
-  `http://127.0.0.1:3425`) answers `/v1/magpie/usage` + `/v1/magpie/quotas`,
-  that is used as the primary source, covering every provider the gateway
-  routes (Codex, CommandCode, OpenCode Go, Anthropic, balances, ...). Set
-  `KAIUSAGE_LOCAL_GATEWAY_DISABLE=1` to force local-DB mode.
-- **Local agent state otherwise:** discovers OpenCode `opencode.db` under
-  `$XDG_DATA_HOME/opencode` / `~/.local/share/opencode`, Hermes `state.db` and
-  `auth.json` under `$HERMES_HOME` / `~/.hermes`, Claude credentials/account,
-  and Codex `auth.json`. OpenCode messages give per-call tokens/cost/timing;
-  Hermes `session_model_usage` gives per-session/model aggregates bucketed by
-  `last_seen`.
+- **Adapters:** a reachable local magpie gateway (`MAGPIE_GATEWAY`, default
+  `http://127.0.0.1:3425`, answering `/v1/magpie/usage` + `/v1/magpie/quotas`)
+  is authoritative for the provider/model routes it reports; local adapters
+  add every route the gateway does not cover, so totals never double-count.
+  Set `KAIUSAGE_LOCAL_GATEWAY_DISABLE=1` to force local-only mode.
+- **Local agent state:** OpenCode `opencode.db` under `$XDG_DATA_HOME/opencode`
+  / `~/.local/share/opencode` (per-call tokens/timing), Hermes `state.db` and
+  `auth.json` under `$HERMES_HOME` / `~/.hermes` (per-session/model aggregates
+  bucketed by `last_seen`, estimated cost when recorded), Claude Code
+  transcripts under `~/.claude/projects/**/*.jsonl` (per-call usage blocks;
+  `KAIUSAGE_CLAUDE_PROJECTS_DIR` overrides), and Codex session rollouts under
+  `~/.codex/sessions/**/rollout-*.jsonl` (`token_count` last-usage records;
+  `KAIUSAGE_CODEX_SESSIONS_DIR` overrides). Claude credentials/account and
+  Codex `auth.json` still provide quota identities.
+- **Dep-free pricing:** agent state usually records tokens but no cost
+  (OpenCode stores `cost: 0`), so each event's cost resolves as: source cost
+  > 0 → known-free (`*-free` models, Ollama, `KAIUSAGE_FREE_PROVIDERS`, and
+  OpenCode providers configured with a private/loopback baseURL — self-hosted
+  model servers) → the vendored `scripts/prices.json` token price table
+  (per-1M input/output/cache rates; reasoning bills at the output rate) →
+  honest `unpriced` (counted in the unpriced total and excluded from spend,
+  never a silent $0). Provider-prefixed and variant ids (`commandcode/
+  deepseek/…-fast`, `gpt-…-900k`) canonicalize to their price family. The
+  snapshot `notes` carry a `cost sources` line counting calls per resolution.
+  Refresh the table from any gateway snapshots with
+  `python3 scripts/fit_prices.py <aiusage-json...>`, or point
+  `KAIUSAGE_PRICES_JSON` at your own table (same `{"models": {…}}` shape).
 - **Local quotas:** Anthropic OAuth (`~/.claude/.credentials.json`), Codex
   ChatGPT usage (`~/.hermes/auth.json` or `~/.codex/auth.json`), and `agy`
   (`agy usage --json`; Gemini Models weekly/5-hour limits) are fetched with
