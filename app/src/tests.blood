@@ -146,6 +146,28 @@ test "clipping respects display width and preserves colour-free text" {
     assert pad_zeros(12345, 2) == "12345"
 }
 
+test "account labels display the identity, not the host/provider path" {
+    // Local tracker paths: <host>/<provider>/<identity>
+    assert account_short("l-server/anthropic/hello@ebbwater.net") == "hello@ebbwater.net"
+    assert account_short("l-server/codex/289a4662") == "289a4662"
+    assert account_short("l-server/opencode-go/OPENCODE_GO_API_KEY") == "OPENCODE_GO_API_KEY"
+    assert account_short("l-server/opencode/l-glimmer") == "l-glimmer"
+    assert account_short("l-server/opencode/basalt") == "basalt"
+    assert account_short("node-a/codex/a1b2c3d4") == "a1b2c3d4"
+    // Gateway labels (no slash path) pass through unchanged.
+    assert account_short("alice@example.com") == "alice@example.com"
+    assert account_short("CommandCode GOAT") == "CommandCode GOAT"
+    assert account_short("user…DdCv") == "user…DdCv"
+    assert account_short("OpenCode Go") == "OpenCode Go"
+    assert account_short("") == ""
+    // Two-segment strings are not local paths: leave them alone.
+    assert account_short("opencode/deepseek-v4.1-flash") == "opencode/deepseek-v4.1-flash"
+    // Host extraction for disambiguation in footers.
+    assert account_host("l-server/anthropic/hello@ebbwater.net") == "l-server"
+    assert account_host("alice@example.com") == ""
+    assert account_host("CommandCode GOAT") == ""
+}
+
 test "RFC 3339 parsing handles offsets, fractions and reset stamps" {
     let z = parse_epoch("2026-12-25T12:39:33Z") ?? 0
     let off = parse_epoch("2026-12-25T04:39:33-08:00") ?? 0

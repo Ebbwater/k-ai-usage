@@ -47,6 +47,36 @@ pub fn clip(s: str, maxw: u64) -> str {
     out
 }
 
+/// Display form of a raw account/sub label.
+///
+/// Local tracker accounts are stored as `<host>/<provider>/<identity>` (or
+/// `<host>/opencode/<provider>` for unattributed routes). The host+provider
+/// prefix is redundant in the UI — the provider is already its own column —
+/// so show just the identity, e.g. `hello@ebbwater.net`, `289a4662`,
+/// `OPENCODE_GO_API_KEY`, `l-glimmer`. Gateway labels such as
+/// `CommandCode GOAT`, `alice@example.com`, or `user…DdCv` have no slashes
+/// and pass through unchanged. The full path survives in the Account Ledger
+/// footer (via `account_host`).
+pub fn account_short(s: str) -> str {
+    if s.is_empty() { return s.clone() }
+    if !s.contains("/") { return s.clone() }
+    let parts = s.split("/")
+    if parts.len() < 3 { return s.clone() }
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { return s.clone() }
+    last
+}
+
+/// Host prefix of a local `<host>/...` account path, for the rare places
+/// that still need to disambiguate same-named accounts across machines.
+/// Empty for gateway labels (no slash path).
+pub fn account_host(s: str) -> str {
+    if !s.contains("/") { return "".clone() }
+    let parts = s.split("/")
+    if parts.len() < 3 { return "".clone() }
+    parts[0].clone()
+}
+
 pub fn clip_left(s: str, maxw: u64) -> str {
     if maxw == 0 { return "" }
     if batatui.width(s) <= maxw { return s.clone() }

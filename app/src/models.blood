@@ -222,7 +222,7 @@ fn draw_model_table(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d
         let name_txt = clip(m.name.clone(), c.model_w)
         let _ = b.write(batatui.rect(c.model_x, y, c.model_w, 1), name_txt, batatui.Style { fg: if selected { accent() } else { text() }, add: BOLD })
         if !c.compact {
-            let _ = b.write(batatui.rect(c.prov_x, y, c.prov_w, 1), clip(m.sub.clone(), c.prov_w), batatui.fg(if selected { muted() } else { faint() }))
+            let _ = b.write(batatui.rect(c.prov_x, y, c.prov_w, 1), clip(account_short(m.sub.clone()), c.prov_w), batatui.fg(if selected { muted() } else { faint() }))
         }
         let _ = b.write(batatui.rect(c.calls_x, y, 7, 1), pad_left(commas(m.calls), 7), batatui.fg(text()))
         if !c.compact {
@@ -268,7 +268,7 @@ fn draw_dossier(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot, d: Da
     let r0 = batatui.rich([
         batatui.span("● ", batatui.fg(pcol)),
         batatui.span(clip(m.name.clone(), 38), batatui.Style { fg: text(), add: BOLD }),
-        batatui.span("  ${clip(m.sub.clone(), 36)}", batatui.fg(muted())),
+        batatui.span("  ${clip(account_short(m.sub.clone()), 36)}", batatui.fg(muted())),
         batatui.span("   via ${provider_label(m.provider.clone())}", batatui.fg(faint())),
     ])
     r0.render(inner.row(0), mut b)

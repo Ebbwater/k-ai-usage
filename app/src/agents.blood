@@ -191,7 +191,7 @@ fn draw_account_panel(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot,
         let y = inner.y + 1 + idx * step
         let col = provider_color(a.provider.clone())
         draw_dot(mut b, inner.x, y, col)
-        let acct = clip(a.account.clone(), name_w)
+        let acct = clip(account_short(a.account.clone()), name_w)
         let acct_w = batatui.width(acct)
         let _ = b.write(batatui.rect(name_x, y, min(name_w, acct_w), 1), acct, batatui.Style { fg: text(), add: BOLD })
         let plan = provider_label(a.provider.clone())
@@ -220,7 +220,9 @@ fn draw_account_panel(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot,
         let rule_y = inner.bottom() - 3
         rule(mut b, inner.x, rule_y, inner.w, ghost())
         let top_acct = accounts[0].clone()
-        let l1 = "TOP  ${clip(top_acct.account.clone(), 28)}  ·  ${pct1(top_acct.cost / total_spend * 100.0)} of spend  ·  ${commas(top_acct.calls)} calls"
+        let top_host = account_host(top_acct.account.clone())
+        let top_label = if top_host.is_empty() { clip(account_short(top_acct.account.clone()), 28) } else { clip("${account_short(top_acct.account.clone())} @ $top_host", 28) }
+        let l1 = "TOP  $top_label  ·  ${pct1(top_acct.cost / total_spend * 100.0)} of spend  ·  ${commas(top_acct.calls)} calls"
         let _ = b.write(inner.row(inner.h - 2), clip(l1, inner.w), batatui.fg(muted()))
         let aggs = provider_aggs(usage.clone())
         let top_prov = if aggs.is_empty() { "—".clone() } else { aggs[0].label.clone() }

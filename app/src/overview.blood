@@ -389,7 +389,7 @@ fn draw_model_leaders(mut b: batatui.Buffer, area: batatui.Rect, snap: Snapshot,
         let sub_x = name_x + nw + 2
         let sub_w = sub(inner.right(), sub_x + cost_w + 2)
         if sub_w >= 6 {
-            let _ = b.write(batatui.rect(sub_x, y, sub_w, 1), clip(m.sub.clone(), sub_w), batatui.fg(faint()))
+            let _ = b.write(batatui.rect(sub_x, y, sub_w, 1), clip(account_short(m.sub.clone()), sub_w), batatui.fg(faint()))
         }
         let _ = b.write(batatui.rect(inner.right() - cost_w, y, cost_w, 1), cost_txt, batatui.Style { fg: amber(), add: BOLD })
 
