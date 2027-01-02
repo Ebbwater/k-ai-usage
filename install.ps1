@@ -47,7 +47,7 @@
     GitHub repo for the one-line bootstrap (default: Ebbwater/k-ai-usage).
 
 .PARAMETER Version
-    Release tag for the bootstrap tarball (default: $env:KAIUSAGE_VERSION or v2.2.0).
+    Release tag for the bootstrap tarball (default: $env:KAIUSAGE_VERSION or v2.2.1).
 
 .PARAMETER NoPathUpdate
     Skip adding BinDir to the user PATH.
@@ -92,7 +92,7 @@ if (-not $Config) {
               else { Join-Path $env:APPDATA "kaiusage\kaiusage.env" }
 }
 if (-not $BinDir) { $BinDir = Join-Path $Prefix "bin" }
-if (-not $Version) { $Version = if ($env:KAIUSAGE_VERSION) { $env:KAIUSAGE_VERSION } else { "v2.2.0" } }
+if (-not $Version) { $Version = if ($env:KAIUSAGE_VERSION) { $env:KAIUSAGE_VERSION } else { "v2.2.1" } }
 if (-not $Host) { $Host = "kaiusage-tracker" }
 if (-not $Label) { $Label = "ai-usage-host" }
 
