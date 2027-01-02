@@ -107,19 +107,16 @@ jobs:
 
       - name: Build kaiusage (native target)
         shell: bash
-        env:
-          BLOOD: ${{ runner.temp }}/blood-bin/blood
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/blood-bin" bin
+          mkdir -p bin
+          # Run the toolchain in place: blood needs its sibling std-store.
+          # (Copying the bare `blood` binary elsewhere breaks std resolution.)
           if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
-            cp "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood.exe" "$RUNNER_TEMP/blood-bin/blood.exe"
-            BLOOD="$RUNNER_TEMP/blood-bin/blood.exe"
+            BLOOD="$HOME/.blood/toolchains/v$BLOOD_VERSION/blood.exe"
             "$BLOOD" build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage.exe
           else
-            cp "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood" "$RUNNER_TEMP/blood-bin/blood"
-            chmod +x "$RUNNER_TEMP/blood-bin/blood"
-            BLOOD="$RUNNER_TEMP/blood-bin/blood"
+            BLOOD="$HOME/.blood/toolchains/v$BLOOD_VERSION/blood"
             # Native toolchain builds the host target by default; --target is
             # passed explicitly so cross-configured musl runners still label
             # the artifact honestly.
