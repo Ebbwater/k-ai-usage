@@ -56,7 +56,8 @@ jobs:
           - label: windows-x86_64
             target: x86_64-pc-windows-msvc
             runner: windows-latest
-            archive: blood-0.0.19-windows-x86_64.zip
+            archive: blood-0.0.23-windows-x86_64.zip
+            toolchain: "0.0.23"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,27 +84,29 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_VERSION: ${{ matrix.toolchain || env.BLOOD_VERSION }}
         run: |
           set -euo pipefail
-          rm -rf "$HOME/.blood/toolchains/v$BLOOD_VERSION" "$RUNNER_TEMP/blood-dist"
+          rm -rf "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION" "$RUNNER_TEMP/blood-dist"
           mkdir -p "$HOME/.blood/toolchains" "$RUNNER_TEMP/blood-dist"
-          gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p "${{ matrix.archive }}" -D "$RUNNER_TEMP/blood-dist"
+          gh release download "v$TOOLCHAIN_VERSION" -R anomalyco/blood -p "${{ matrix.archive }}" -D "$RUNNER_TEMP/blood-dist"
+          echo "TOOLCHAIN_VERSION=$TOOLCHAIN_VERSION" >> "$GITHUB_ENV"
           if [[ "${{ matrix.archive }}" == *.zip ]]; then
             python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
               "$RUNNER_TEMP/blood-dist/${{ matrix.archive }}" "$RUNNER_TEMP/blood-dist/unzipped"
             src=$(find "$RUNNER_TEMP/blood-dist/unzipped" -name blood.exe -print -quit | xargs -r dirname)
             test -n "$src"
-            mkdir -p "$HOME/.blood/toolchains/v$BLOOD_VERSION"
-            cp -R "$src"/. "$HOME/.blood/toolchains/v$BLOOD_VERSION"/
+            mkdir -p "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"
+            cp -R "$src"/. "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"/
           else
             tar -xzf "$RUNNER_TEMP/blood-dist/${{ matrix.archive }}" -C "$RUNNER_TEMP/blood-dist"
             src=$(find "$RUNNER_TEMP/blood-dist" -maxdepth 2 -name blood -type f -print -quit | xargs -r dirname)
             test -n "$src"
-            mkdir -p "$HOME/.blood/toolchains/v$BLOOD_VERSION"
-            cp -R "$src"/. "$HOME/.blood/toolchains/v$BLOOD_VERSION"/
+            mkdir -p "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"
+            cp -R "$src"/. "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"/
           fi
-          chmod +x "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood" || true
-          "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood" --version
+          chmod +x "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood" || true
+          "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood" --version || "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood.exe" --version
 
       - name: Build kaiusage (native target)
         shell: bash
@@ -113,10 +116,10 @@ jobs:
           # Run the toolchain in place: blood needs its sibling std-store.
           # (Copying the bare `blood` binary elsewhere breaks std resolution.)
           if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
-            BLOOD="$HOME/.blood/toolchains/v$BLOOD_VERSION/blood.exe"
+            BLOOD="$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood.exe"
             "$BLOOD" build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage.exe
           else
-            BLOOD="$HOME/.blood/toolchains/v$BLOOD_VERSION/blood"
+            BLOOD="$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood"
             # Native toolchain builds the host target by default; --target is
             # passed explicitly so cross-configured musl runners still label
             # the artifact honestly.
