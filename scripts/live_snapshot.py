@@ -37,7 +37,6 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime as dt
-import fcntl
 import json
 import os
 import re
@@ -50,6 +49,19 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portable import (  # noqa: E402
+    IS_WINDOWS,
+    file_lock,
+    has_path_sep,
+    is_executable_file,
+    public_chmod,
+    public_fchmod,
+    run_command,
+    user_config_dir,
+    user_data_dir,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 BEGIN = "@@KAI_BEGIN@@\n"
@@ -106,9 +118,7 @@ def default_config_path() -> Path:
     override = os.environ.get("KAIUSAGE_CONFIG", "").strip()
     if override:
         return Path(override).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base / "kaiusage" / "kaiusage.env"
+    return user_config_dir() / "kaiusage" / "kaiusage.env"
 
 
 def parse_config_file(path: Path) -> dict[str, str]:
@@ -270,8 +280,7 @@ def history_enabled_for(profile: Profile) -> bool:
 def history_dir_for(profile: Profile) -> Path:
     if profile.history_dir:
         return Path(profile.history_dir).expanduser()
-    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    base = user_data_dir()
     label = sanitize_label(derive_source_label(profile)) or "tracker"
     return base / "kaiusage" / "history" / label
 
@@ -351,29 +360,14 @@ def history_record(payload: dict) -> dict:
 
 def _ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+    public_chmod(path, 0o700)
 
 
 @contextlib.contextmanager
 def _history_lock(history_dir: Path):
     _ensure_private_dir(history_dir)
-    lock_path = history_dir / ".lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        try:
-            os.chmod(lock_path, 0o600)
-        except OSError:
-            pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock(history_dir / ".lock", 0o600):
         yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _read_records(path: Path) -> tuple[list[dict], int]:
@@ -420,15 +414,12 @@ def compact_history_file(path: Path, retention_days: int, now: float | None = No
     if path.exists():
         fd, tmp_name = tempfile.mkstemp(prefix=".history-", suffix=".tmp", dir=str(path.parent))
         try:
-            os.fchmod(fd, 0o600)
+            public_fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 for record in kept:
                     handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
             os.replace(tmp_name, path)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            public_chmod(path, 0o600)
         except Exception:
             try:
                 os.unlink(tmp_name)
@@ -451,10 +442,7 @@ def append_history(profile: Profile, payload: dict, now: float | None = None) ->
             with os.fdopen(fd, "a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         finally:
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            public_chmod(path, 0o600)
         marker = history_dir / ".last_prune"
         last_prune = 0.0
         try:
@@ -469,7 +457,7 @@ def append_history(profile: Profile, payload: dict, now: float | None = None) ->
             compact_history_file(path, profile.history_retention_days, now_ts)
             try:
                 marker.write_text(f"{now_ts:.0f}\n", encoding="utf-8")
-                os.chmod(marker, 0o600)
+                public_chmod(marker, 0o600)
             except OSError:
                 pass
     return path
@@ -605,16 +593,18 @@ def utc_now() -> str:
 
 
 def run(cmd: list[str], *, timeout: int) -> str:
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if done.returncode != 0:
-        detail = (done.stderr or done.stdout or "").strip().splitlines()
-        tail = " | ".join(detail[-3:]) if detail else "no diagnostic output"
-        raise RuntimeError(f"{cmd[0]} failed ({done.returncode}): {tail[:300]}")
-    return done.stdout
+    return run_command(cmd, timeout=timeout)
 
 
 def _run_period(argv: list[str]) -> dict:
     return json.loads(run(argv, timeout=60))
+
+
+def _local_bin_argv(binary: str) -> list[str]:
+    """Argv prefix for a local tracker path, invoking Python for ``.py`` scripts."""
+    if binary.lower().endswith(".py"):
+        return [sys.executable or "python3", binary]
+    return [binary]
 
 
 def resolve_local_bin(profile: Profile) -> str:
@@ -622,7 +612,7 @@ def resolve_local_bin(profile: Profile) -> str:
     the configured value is only the default ~/.local/bin/aiusage placeholder."""
     binary = os.path.expanduser(profile.local_bin)
     resolved = ""
-    if "/" in binary:
+    if has_path_sep(binary):
         if os.path.exists(binary):
             resolved = binary
     else:
@@ -636,17 +626,18 @@ def resolve_local_bin(profile: Profile) -> str:
 
 def fetch_local(profile: Profile) -> dict:
     binary = resolve_local_bin(profile)
-    if "/" not in binary:
+    if not has_path_sep(binary):
         found = shutil.which(binary)
         if not found:
             raise RuntimeError(f"local aiusage binary not found in PATH: {binary}")
         binary = found
-    if not os.access(binary, os.X_OK):
+    if not is_executable_file(binary):
         raise RuntimeError(f"local aiusage binary is not executable: {binary}")
+    prefix = _local_bin_argv(binary)
 
     def one(item: tuple[str, str]) -> tuple[str, dict]:
         key, period = item
-        return key, _run_period([binary, "--json", "--period", period])
+        return key, _run_period([*prefix, "--json", "--period", period])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         fetched = dict(pool.map(one, PERIODS))
@@ -798,7 +789,7 @@ def run_doctor(profile: Profile) -> tuple[bool, dict]:
                 payload = build_payload(profile)
         elif profile.mode == "local":
             binary = resolve_local_bin(profile)
-            found = shutil.which(binary) if "/" not in binary else (binary if os.access(binary, os.X_OK) else None)
+            found = shutil.which(binary) if not has_path_sep(binary) else (binary if is_executable_file(binary) else None)
             checks.append(_check("local tracker", bool(found), str(found or binary)))
             if found:
                 payload = build_payload(profile)

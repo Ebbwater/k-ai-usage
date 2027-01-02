@@ -211,11 +211,31 @@ fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     if value.is_empty() { fallback.clone() } else { value }
 }
 
-fn helper_path() -> str needs { std.sys.Env } {
+fn python_program() -> str needs { std.sys.Env } {
+    let explicit = env_or("KAIUSAGE_PYTHON".clone(), "".clone())
+    if !explicit.is_empty() { return explicit }
+    "python3".clone()
+}
+
+fn helper_path() -> str needs { std.sys.Env, std.sys.Process } {
     let explicit = env_or("KAIUSAGE_HELPER".clone(), "".clone())
     if !explicit.is_empty() { return explicit }
     let home = env_or("KAIUSAGE_HOME".clone(), "".clone())
-    if !home.is_empty() { return "$home/scripts/live_snapshot.py" }
+    if !home.is_empty() { return std.path.join(home.clone(), "scripts/live_snapshot.py") }
+    let self_path = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "".clone() }
+    if !self_path.is_empty() {
+        let parent = try { std.path.parent(self_path.clone())? } catch { NotFound { .. } => "".clone() }
+        if !parent.is_empty() {
+            // bin/kaiusage(.exe) -> ../scripts/live_snapshot.py
+            // kaiusage(.cmd)/kaiusage.exe at the root -> scripts/live_snapshot.py
+            if parent.ends_with("/bin") || parent.ends_with("\\bin") {
+                let root = try { std.path.parent(parent.clone())? } catch { NotFound { .. } => "".clone() }
+                if !root.is_empty() { return std.path.join(std.path.join(root, "scripts"), "live_snapshot.py") }
+            } else {
+                return std.path.join(std.path.join(parent, "scripts"), "live_snapshot.py")
+            }
+        }
+    }
     "scripts/live_snapshot.py".clone()
 }
 
@@ -429,7 +449,7 @@ impl batatui.Application for LiveApp {
 }
 
 fn spawn_session() -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let cmd = std.sys.command("python3")
+    let cmd = std.sys.command(python_program())
     cmd.args = [helper_path(), "--serve"]
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
 }
@@ -492,7 +512,7 @@ fn run_interactive(cli: Cli) -> () needs { std.sys.Tty, std.sys.Stdio, std.os.Li
 }
 
 fn run_doctor(cli: Cli) -> () needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let cmd = std.sys.command("python3")
+    let cmd = std.sys.command(python_program())
     cmd.args = [helper_path(), "--doctor"]
     if cli.doctor_json { cmd.args.push("--doctor-json") }
     let outcome = try {
@@ -516,7 +536,7 @@ fn run_doctor(cli: Cli) -> () needs { std.sys.Process, std.sys.Env, std.sys.Stdi
 }
 
 fn run_helper_flag(flag: str, force: bool) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let cmd = std.sys.command("python3")
+    let cmd = std.sys.command(python_program())
     cmd.args = [helper_path(), flag.clone()]
     if force { cmd.args.push("--force") }
     let outcome = try {

@@ -1,0 +1,186 @@
+name: Release
+
+# Native builds per target. Blood 0.0.19 is pinned: it builds this tree on
+# Linux/macOS/Windows, while 0.0.29+ currently rejects vendor/batatui's root
+# std.sys.Host provide (see README "Known boundaries").
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v2.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            archive: blood-0.0.19-linux-x86_64.tar.gz
+          - label: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            archive: blood-0.0.19-linux-arm64.tar.gz
+          - label: linux-x86_64-musl
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            archive: blood-0.0.19-linux-x86_64.tar.gz
+            musl: true
+          - label: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            archive: blood-0.0.19-linux-arm64.tar.gz
+            musl: true
+          - label: darwin-arm64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+            archive: blood-0.0.19-macos-arm64.tar.gz
+          - label: darwin-x86_64
+            target: x86_64-apple-darwin
+            runner: macos-13
+            archive: blood-0.0.19-macos-arm64.tar.gz
+          - label: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            archive: blood-0.0.19-windows-x86_64.zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install musl toolchain (Linux musl targets)
+        if: ${{ matrix.musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-dev musl-tools
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+            sudo ln -sfn /usr/aarch64-linux-gnu/lib /usr/lib/aarch64-linux-musl
+          fi
+
+      - name: Download pinned Blood toolchain
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME/.blood/toolchains/v$BLOOD_VERSION" "$RUNNER_TEMP/blood-dist"
+          mkdir -p "$HOME/.blood/toolchains" "$RUNNER_TEMP/blood-dist"
+          gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p "${{ matrix.archive }}" -D "$RUNNER_TEMP/blood-dist"
+          if [[ "${{ matrix.archive }}" == *.zip ]]; then
+            python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
+              "$RUNNER_TEMP/blood-dist/${{ matrix.archive }}" "$RUNNER_TEMP/blood-dist/unzipped"
+            src=$(find "$RUNNER_TEMP/blood-dist/unzipped" -name blood.exe -print -quit | xargs -r dirname)
+            test -n "$src"
+            mkdir -p "$HOME/.blood/toolchains/v$BLOOD_VERSION"
+            cp -R "$src"/. "$HOME/.blood/toolchains/v$BLOOD_VERSION"/
+          else
+            tar -xzf "$RUNNER_TEMP/blood-dist/${{ matrix.archive }}" -C "$RUNNER_TEMP/blood-dist"
+            src=$(find "$RUNNER_TEMP/blood-dist" -maxdepth 2 -name blood -type f -print -quit | xargs -r dirname)
+            test -n "$src"
+            mkdir -p "$HOME/.blood/toolchains/v$BLOOD_VERSION"
+            cp -R "$src"/. "$HOME/.blood/toolchains/v$BLOOD_VERSION"/
+          fi
+          chmod +x "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood" || true
+          "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood" --version
+
+      - name: Build kaiusage (native target)
+        shell: bash
+        env:
+          BLOOD: ${{ runner.temp }}/blood-bin/blood
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/blood-bin" bin
+          if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
+            cp "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood.exe" "$RUNNER_TEMP/blood-bin/blood.exe"
+            BLOOD="$RUNNER_TEMP/blood-bin/blood.exe"
+            "$BLOOD" build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage.exe
+          else
+            cp "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood" "$RUNNER_TEMP/blood-bin/blood"
+            chmod +x "$RUNNER_TEMP/blood-bin/blood"
+            BLOOD="$RUNNER_TEMP/blood-bin/blood"
+            # Native toolchain builds the host target by default; --target is
+            # passed explicitly so cross-configured musl runners still label
+            # the artifact honestly.
+            "$BLOOD" build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage
+          fi
+          ls -la bin/
+
+      - name: Smoke-test the built binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
+            ./bin/kaiusage.exe --plain --width 80 --height 24 | head -n 3
+          else
+            ./bin/kaiusage --plain --width 80 --height 24 | head -n 3
+          fi
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
+            python3 tools/make_dist.py --version "$VER" --target windows-x86_64 --binary bin/kaiusage.exe
+          else
+            python3 tools/make_dist.py --version "$VER" --target "${{ matrix.target }}" --binary bin/kaiusage
+          fi
+          ls -la dist/
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaiusage-${{ matrix.label }}
+          path: dist/kaiusage-*-${{ matrix.label }}.*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kaiusage-*
+          merge-multiple: true
+          path: dist-artifacts
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -la dist-artifacts/
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-artifacts/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist-artifacts/* -R "$GITHUB_REPOSITORY" \
+              --title "KAIUSAGE ${TAG#v}" \
+              --notes "Cross-platform release: Linux (glibc + musl), macOS, and Windows builds. Linux/macOS: \`curl -fsSL https://www.ebbwater.net/tools/kaiusage/install.sh | sh\`. Windows: download the windows-x86_64 ZIP and run \`pwsh -File .\\install.ps1\`."
+          fi

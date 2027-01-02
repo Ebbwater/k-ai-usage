@@ -150,10 +150,27 @@ RELEASE_TAG=${KAIUSAGE_VERSION:-v2.2.0}
 
 bootstrap_from_release() {
   command -v curl >/dev/null 2>&1 || die "curl is required for the one-line install (or clone the repo and run ./install.sh)"
-  _os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  _arch=$(uname -m)
-  case $_arch in x86_64|amd64) _arch=x86_64 ;; aarch64|arm64) _arch=arm64 ;; esac
-  _asset="kaiusage-${RELEASE_TAG#v}-$_os-$_arch.tar.gz"
+  _os_raw=$(uname -s)
+  _arch_raw=$(uname -m)
+  case $_os_raw in
+    Linux) _os=linux ;;
+    Darwin) _os=darwin ;;
+    *) die "unsupported operating system '$_os_raw' — kaiusage ships Linux and macOS builds; on Windows use install.ps1 from the windows ZIP" ;;
+  esac
+  case $_arch_raw in
+    x86_64|amd64) _arch=x86_64 ;;
+    aarch64|arm64) _arch=arm64 ;;
+    *) die "unsupported architecture '$_arch_raw' — kaiusage ships x86_64 and arm64 builds" ;;
+  esac
+  _libc=""
+  if [ "$_os" = linux ]; then
+    _libc=$(ldd --version 2>/dev/null | head -n 1)
+    case $_libc in
+      *musl*) _libc="-musl" ;;
+      *) _libc="" ;;
+    esac
+  fi
+  _asset="kaiusage-${RELEASE_TAG#v}-$_os-$_arch$_libc.tar.gz"
   _token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
   _tmp=$(mktemp -d)
   # shellcheck disable=SC2064
@@ -190,11 +207,21 @@ bootstrap_from_release() {
 
   if _curl "$_url.sha256" -o "$_tmp/pkg.tar.gz.sha256" 2>/dev/null; then
     _want=$(awk '{print $1}' "$_tmp/pkg.tar.gz.sha256")
-    if command -v sha256sum >/dev/null 2>&1 && [ -n "$_want" ]; then
-      _got=$(sha256sum "$_tmp/pkg.tar.gz" | awk '{print $1}')
+    if [ -n "$_want" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        _got=$(sha256sum "$_tmp/pkg.tar.gz" | awk '{print $1}')
+      elif command -v shasum >/dev/null 2>&1; then
+        _got=$(shasum -a 256 "$_tmp/pkg.tar.gz" | awk '{print $1}')
+      else
+        die "a SHA-256 tool (sha256sum or shasum) is required to verify $_asset"
+      fi
+      _got=$(printf '%s' "$_got" | tr '[:upper:]' '[:lower:]')
+      _want=$(printf '%s' "$_want" | tr '[:upper:]' '[:lower:]')
       [ "$_got" = "$_want" ] || die "checksum mismatch for $_asset"
       echo "install: checksum ok" >&2
     fi
+  else
+    die "could not download the SHA-256 sidecar for $_asset — refusing to install unverified bytes"
   fi
 
   mkdir -p "$_tmp/src"
@@ -281,6 +308,7 @@ fi
 
 case $MODE in ssh|local|fixture|offline) ;; *) die "--mode must be ssh, local, fixture, or offline" ;; esac
 
+command -v python3 >/dev/null 2>&1 || die "python3 is required for the live helper (install Python 3.9+ and ensure python3 is on PATH)"
 if [ "$REBUILD" -eq 1 ] || [ ! -x "$ROOT/bin/kaiusage" ]; then
   command -v make >/dev/null 2>&1 || die "make is required to build; install GNU Make or use a tree with bin/kaiusage"
   (cd "$ROOT" && make build)
@@ -296,6 +324,9 @@ mv -f "$PREFIX/bin/.kaiusage.new.$$" "$PREFIX/bin/kaiusage"
 cp "$ROOT/kaiusage" "$PREFIX/kaiusage"
 cp "$ROOT/scripts/live_snapshot.py" "$PREFIX/scripts/live_snapshot.py"
 cp "$ROOT/scripts/local_aiusage.py" "$PREFIX/scripts/local_aiusage.py"
+cp "$ROOT/scripts/fit_prices.py" "$PREFIX/scripts/fit_prices.py"
+cp "$ROOT/scripts/portable.py" "$PREFIX/scripts/portable.py"
+cp "$ROOT/scripts/prices.json" "$PREFIX/scripts/prices.json"
 cp "$ROOT/scripts/kaiusage-source" "$PREFIX/scripts/kaiusage-source"
 cp "$ROOT/scripts/install-source-host.sh" "$PREFIX/scripts/install-source-host.sh"
 cp "$ROOT/config/kaiusage.env.example" "$PREFIX/config/kaiusage.env.example"
@@ -307,7 +338,8 @@ cp "$ROOT/integrations/herdr/run-kaiusage.sh" "$PREFIX/integrations/herdr/run-ka
 cp "$ROOT/docs/CONNECTING.md" "$PREFIX/CONNECTING.md" 2>/dev/null || true
 cp "$ROOT/README.md" "$PREFIX/README.md" 2>/dev/null || true
 chmod +x "$PREFIX/kaiusage" "$PREFIX/bin/kaiusage" "$PREFIX/scripts/live_snapshot.py" \
-  "$PREFIX/scripts/local_aiusage.py" "$PREFIX/scripts/kaiusage-source" "$PREFIX/scripts/install-source-host.sh" \
+  "$PREFIX/scripts/local_aiusage.py" "$PREFIX/scripts/fit_prices.py" "$PREFIX/scripts/portable.py" \
+  "$PREFIX/scripts/kaiusage-source" "$PREFIX/scripts/install-source-host.sh" \
   "$PREFIX/integrations/herdr/ensure_pane.py" "$PREFIX/integrations/herdr/ensure_hc_pane.py" "$PREFIX/integrations/herdr/run-kaiusage.sh"
 
 if [ -e "$CONFIG" ] && [ "$FORCE_CONFIG" -eq 0 ]; then

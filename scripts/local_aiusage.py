@@ -34,7 +34,6 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
-import fcntl
 import ipaddress
 import json
 import os
@@ -51,6 +50,15 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portable import (  # noqa: E402
+    public_chmod,
+    user_cache_dir,
+    user_config_dir,
+    user_data_dir,
+)
+from portable import file_lock as _portable_file_lock  # noqa: E402
 
 
 def _host_label(raw: str) -> str:
@@ -85,9 +93,9 @@ def _pick_existing(env_name: str, candidates: list[str]) -> str:
 
 
 HOST = _host_label(os.environ.get("AIUSAGE_LOCAL_HOST", "").strip() or socket.gethostname().split(".")[0] or "local")
-XDG_DATA = os.environ.get("XDG_DATA_HOME", "").strip() or "~/.local/share"
-XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME", "").strip() or "~/.config"
-XDG_CACHE = os.environ.get("XDG_CACHE_HOME", "").strip() or "~/.cache"
+XDG_DATA = str(user_data_dir())
+XDG_CONFIG = str(user_config_dir())
+XDG_CACHE = str(user_cache_dir())
 HERMES_HOME = os.environ.get("HERMES_HOME", "").strip() or "~/.hermes"
 CODEX_HOME = os.environ.get("CODEX_HOME", "").strip() or "~/.codex"
 OPENCODE_DB = _pick_file("OPENCODE_DB", [
@@ -1147,7 +1155,7 @@ def _anthropic_write_back(path: str, raw: bytes, updates: dict) -> bool:
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(d, f, indent=2)
-            os.chmod(tmp, 0o600)
+            public_chmod(tmp, 0o600)
             os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):
@@ -1326,10 +1334,8 @@ def get_anthropic_entry(ids: dict) -> dict | None:
         return None
     # Serialize cache fill across the four parallel --period invocations.
     os.makedirs(os.path.dirname(ANTHROPIC_CACHE_FILE), exist_ok=True)
-    lock_path = ANTHROPIC_CACHE_FILE + ".lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    lock_path = Path(ANTHROPIC_CACHE_FILE + ".lock")
+    with _portable_file_lock(lock_path, 0o600):
         cached = _anthropic_cache_read()
         if cached is not None:
             if isinstance(cached, dict):
@@ -1339,11 +1345,6 @@ def get_anthropic_entry(ids: dict) -> dict | None:
         if entry is not None:
             _anthropic_cache_write(entry)
         return entry
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _cache_read_from(path: str):
@@ -1378,10 +1379,8 @@ def _cache_write_to(path: str, entry) -> None:
 def _cached_entry(cache_file: str, produce):
     """Serialize a quota fetch across the four parallel --period processes."""
     os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-    lock_path = cache_file + ".lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    lock_path = Path(cache_file + ".lock")
+    with _portable_file_lock(lock_path, 0o600):
         cached = _cache_read_from(cache_file)
         if cached is not None:
             return cached
@@ -1389,11 +1388,6 @@ def _cached_entry(cache_file: str, produce):
         if entry is not None:
             _cache_write_to(cache_file, entry)
         return entry
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 # ------------------------------------------------------ local Codex quota --
