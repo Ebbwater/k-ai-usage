@@ -80,7 +80,39 @@ jobs:
             sudo ln -sfn /usr/aarch64-linux-gnu/lib /usr/lib/aarch64-linux-musl
           fi
 
-      - name: Download pinned Blood toolchain
+      - name: Download pinned Blood toolchain (Windows)
+        if: ${{ matrix.label == 'windows-x86_64' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_VERSION: ${{ matrix.toolchain || env.BLOOD_VERSION }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tc = Join-Path $env:HOME ".blood\toolchains\v$env:TOOLCHAIN_VERSION"
+          $dist = Join-Path $env:RUNNER_TEMP "blood-dist"
+          Remove-Item -Recurse -Force $tc -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $tc, $dist | Out-Null
+          gh release download "v$env:TOOLCHAIN_VERSION" -R anomalyco/blood -p "${{ matrix.archive }}" -D $dist
+          if ($LASTEXITCODE -ne 0) { throw "gh release download failed ($LASTEXITCODE)" }
+          $zip = Join-Path $dist "${{ matrix.archive }}"
+          $unzipped = Join-Path $dist "unzipped"
+          Expand-Archive -Path $zip -DestinationPath $unzipped -Force
+          # ZIP layout: bin/blood.exe + share/blood/... (std-store resolved
+          # relative to the exe's install root, so keep the whole tree.)
+          $root = $unzipped
+          if (-not (Test-Path (Join-Path $root "bin\blood.exe"))) {
+            $hit = Get-ChildItem -Path $unzipped -Recurse -Filter blood.exe | Select-Object -First 1
+            if (-not $hit) { throw "blood.exe not found in archive" }
+            $root = Split-Path (Split-Path $hit.FullName -Parent) -Parent
+          }
+          Copy-Item -Path (Join-Path $root "*") -Destination $tc -Recurse -Force
+          "TOOLCHAIN_VERSION=$env:TOOLCHAIN_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & (Join-Path $tc "bin\blood.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed" }
+
+      - name: Download pinned Blood toolchain (POSIX)
+        if: ${{ matrix.label != 'windows-x86_64' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,63 +123,75 @@ jobs:
           mkdir -p "$HOME/.blood/toolchains" "$RUNNER_TEMP/blood-dist"
           gh release download "v$TOOLCHAIN_VERSION" -R anomalyco/blood -p "${{ matrix.archive }}" -D "$RUNNER_TEMP/blood-dist"
           echo "TOOLCHAIN_VERSION=$TOOLCHAIN_VERSION" >> "$GITHUB_ENV"
-          if [[ "${{ matrix.archive }}" == *.zip ]]; then
-            python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
-              "$RUNNER_TEMP/blood-dist/${{ matrix.archive }}" "$RUNNER_TEMP/blood-dist/unzipped"
-            src=$(find "$RUNNER_TEMP/blood-dist/unzipped" -name blood.exe -print -quit | xargs -r dirname)
-            test -n "$src"
-            mkdir -p "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"
-            cp -R "$src"/. "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"/
-          else
-            tar -xzf "$RUNNER_TEMP/blood-dist/${{ matrix.archive }}" -C "$RUNNER_TEMP/blood-dist"
-            src=$(find "$RUNNER_TEMP/blood-dist" -maxdepth 2 -name blood -type f -print -quit | xargs -r dirname)
-            test -n "$src"
-            mkdir -p "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"
-            cp -R "$src"/. "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"/
-          fi
+          tar -xzf "$RUNNER_TEMP/blood-dist/${{ matrix.archive }}" -C "$RUNNER_TEMP/blood-dist"
+          src=$(find "$RUNNER_TEMP/blood-dist" -maxdepth 2 -name blood -type f -print -quit | xargs -r dirname)
+          test -n "$src"
+          mkdir -p "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"
+          cp -R "$src"/. "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION"/
           chmod +x "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood" || true
-          "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood" --version || "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood.exe" --version
+          "$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood" --version
 
-      - name: Build kaiusage (native target)
+      - name: Build kaiusage (Windows)
+        if: ${{ matrix.label == 'windows-x86_64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          # Run the toolchain in place: blood needs its sibling std-store.
+          $blood = Join-Path $env:HOME ".blood\toolchains\v$env:TOOLCHAIN_VERSION\bin\blood.exe"
+          & $blood build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+          Get-ChildItem bin/
+
+      - name: Build kaiusage (POSIX)
+        if: ${{ matrix.label != 'windows-x86_64' }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p bin
           # Run the toolchain in place: blood needs its sibling std-store.
           # (Copying the bare `blood` binary elsewhere breaks std resolution.)
-          if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
-            BLOOD="$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood.exe"
-            "$BLOOD" build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage.exe
-          else
-            BLOOD="$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood"
-            # Native toolchain builds the host target by default; --target is
-            # passed explicitly so cross-configured musl runners still label
-            # the artifact honestly.
-            "$BLOOD" build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage
-          fi
+          BLOOD="$HOME/.blood/toolchains/v$TOOLCHAIN_VERSION/blood"
+          # Native toolchain builds the host target by default; --target is
+          # passed explicitly so cross-configured musl runners still label
+          # the artifact honestly.
+          "$BLOOD" build kaiusage.main --release --target "${{ matrix.target }}" -o ./bin/kaiusage
           ls -la bin/
 
-      - name: Smoke-test the built binary
+      - name: Smoke-test the built binary (Windows)
+        if: ${{ matrix.label == 'windows-x86_64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & ./bin/kaiusage.exe --plain --width 80 --height 24 | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
+
+      - name: Smoke-test the built binary (POSIX)
+        if: ${{ matrix.label != 'windows-x86_64' }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
-            ./bin/kaiusage.exe --plain --width 80 --height 24 | head -n 3
-          else
-            ./bin/kaiusage --plain --width 80 --height 24 | head -n 3
-          fi
+          ./bin/kaiusage --plain --width 80 --height 24 | head -n 3
 
-      - name: Package release archive
+      - name: Package release archive (Windows)
+        if: ${{ matrix.label == 'windows-x86_64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $ver = $tag.TrimStart("v")
+          python tools/make_dist.py --version $ver --target windows-x86_64 --binary bin/kaiusage.exe
+          if ($LASTEXITCODE -ne 0) { throw "make_dist failed" }
+          Get-ChildItem dist/
+
+      - name: Package release archive (POSIX)
+        if: ${{ matrix.label != 'windows-x86_64' }}
         shell: bash
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
-          if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
-            python3 tools/make_dist.py --version "$VER" --target windows-x86_64 --binary bin/kaiusage.exe
-          else
-            python3 tools/make_dist.py --version "$VER" --target "${{ matrix.target }}" --binary bin/kaiusage
-          fi
+          python3 tools/make_dist.py --version "$VER" --target "${{ matrix.target }}" --binary bin/kaiusage
           ls -la dist/
 
       - name: Upload archive artifact
