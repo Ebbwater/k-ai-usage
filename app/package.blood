@@ -1,6 +1,6 @@
 Package {
     name: "kaiusage"
-    version: "2.2.1"
+    version: "2.2.2"
     entry: "kaiusage.main"
     src: "src"
     ffi: Ffi {}
