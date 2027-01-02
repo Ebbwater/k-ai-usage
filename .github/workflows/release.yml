@@ -163,8 +163,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & ./bin/kaiusage.exe --plain --width 80 --height 24 | Select-Object -First 3
-          if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
+          # Capture fully first: piping into Select-Object -First closes the
+          # upstream pipe early and would fail a healthy binary.
+          $lines = & ./bin/kaiusage.exe --plain --width 80 --height 24
+          if ($LASTEXITCODE -ne 0) { throw "smoke test failed ($LASTEXITCODE)" }
+          $lines | Select-Object -First 3
+          if (-not $lines -or $lines.Count -lt 24) { throw "smoke test produced $($lines.Count) lines, expected 24" }
 
       - name: Smoke-test the built binary (POSIX)
         if: ${{ matrix.label != 'windows-x86_64' }}
